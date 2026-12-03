@@ -1,9 +1,15 @@
 import { h_flex, v_flex } from "gpui-base";
 import { type AsyncContext, type Context, div, type Element, type FocusHandle, type KeyEvent } from "gpui-kit";
 import { VERSION } from "../version.ts";
+import type { Overlay } from "./overlay.ts";
 import type { TabView } from "./shell.ts";
 import { type Look, setThemeMode, type ThemeMode, themeMode } from "./theme.ts";
 import { box, padToWidth } from "./widgets.ts";
+
+function intervalSeconds(text: string): number | null {
+  const seconds = Number(text);
+  return /^\d+$/.test(text.trim()) && seconds >= 1 && seconds <= 2147483 ? seconds : null;
+}
 
 const LABEL_WIDTH = 24;
 const THEME_OPTIONS: readonly { mode: ThemeMode; label: string; description: string }[] = [
@@ -109,6 +115,7 @@ export class SettingsTab implements TabView {
   readonly id = "settings";
   graph: boolean;
   autoRefresh: boolean;
+  refreshSeconds = intervalSeconds(localStorage.getItem("git-refresh-seconds") ?? "") ?? 60;
   private selected = 0;
   private themeOpen = false;
   private themeCursor = 0;
@@ -118,6 +125,8 @@ export class SettingsTab implements TabView {
     cx: AsyncContext,
     private readonly checkUpdates: (cx: Context) => void,
     private readonly updateStatus: () => string | null,
+    private readonly overlay: Overlay,
+    private readonly reschedule: (cx: Context) => void,
   ) {
     this.handle = cx.focus_handle();
     this.graph = localStorage.getItem("git-graph") !== "off";
@@ -184,11 +193,37 @@ export class SettingsTab implements TabView {
         control: this.autoRefresh ? "ON" : "OFF",
         on: this.autoRefresh,
         status: this.autoRefresh ? "Watching the repository" : "Refresh from Commands",
-        description: "Reloads status when files change and every 10 seconds",
+        description: "Watches file changes and periodically fetches remote updates.",
         activate: () => {
           this.themeOpen = false;
           this.autoRefresh = !this.autoRefresh;
           localStorage.setItem("git-auto-refresh", this.autoRefresh ? "on" : "off");
+        },
+      },
+      {
+        id: "interval",
+        label: "Refresh interval",
+        kind: "action",
+        control: "[Enter] Edit",
+        on: false,
+        status: `${this.refreshSeconds} s`,
+        description: "Time between local status checks and remote fetches",
+        activate: () => {
+          this.themeOpen = false;
+          this.overlay.open({
+            kind: "form",
+            title: "Refresh interval",
+            fields: [{ label: "Seconds", value: String(this.refreshSeconds) }],
+            primary: "Save",
+            onSubmit: ([value], cx) => {
+              const seconds = intervalSeconds(value ?? "");
+              if (seconds === null) return "Enter a whole number from 1 to 2147483 seconds.";
+              localStorage.setItem("git-refresh-seconds", String(seconds));
+              this.refreshSeconds = seconds;
+              this.reschedule(cx);
+              return null;
+            },
+          });
         },
       },
       {

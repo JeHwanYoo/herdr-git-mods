@@ -10836,6 +10836,10 @@ class Overlay {
 // src/ui/settings.ts
 import { h_flex as h_flex21, v_flex as v_flex22 } from "gpui-base";
 import { div as div25 } from "gpui-kit";
+function intervalSeconds(text) {
+  const seconds = Number(text);
+  return /^\d+$/.test(text.trim()) && seconds >= 1 && seconds <= 2147483 ? seconds : null;
+}
 var LABEL_WIDTH = 24;
 var THEME_OPTIONS = [
   { mode: "auto", label: "Auto", description: "Follows Herdr dark or light theme" },
@@ -10861,16 +10865,21 @@ function actionControl(look, text) {
 class SettingsTab {
   checkUpdates;
   updateStatus;
+  overlay;
+  reschedule;
   id = "settings";
   graph;
   autoRefresh;
+  refreshSeconds = intervalSeconds(localStorage.getItem("git-refresh-seconds") ?? "") ?? 60;
   selected = 0;
   themeOpen = false;
   themeCursor = 0;
   handle;
-  constructor(cx, checkUpdates, updateStatus) {
+  constructor(cx, checkUpdates, updateStatus, overlay, reschedule) {
     this.checkUpdates = checkUpdates;
     this.updateStatus = updateStatus;
+    this.overlay = overlay;
+    this.reschedule = reschedule;
     this.handle = cx.focus_handle();
     this.graph = localStorage.getItem("git-graph") !== "off";
     this.autoRefresh = localStorage.getItem("git-auto-refresh") !== "off";
@@ -10928,11 +10937,38 @@ class SettingsTab {
         control: this.autoRefresh ? "ON" : "OFF",
         on: this.autoRefresh,
         status: this.autoRefresh ? "Watching the repository" : "Refresh from Commands",
-        description: "Reloads status when files change and every 10 seconds",
+        description: "Watches file changes and periodically fetches remote updates.",
         activate: () => {
           this.themeOpen = false;
           this.autoRefresh = !this.autoRefresh;
           localStorage.setItem("git-auto-refresh", this.autoRefresh ? "on" : "off");
+        }
+      },
+      {
+        id: "interval",
+        label: "Refresh interval",
+        kind: "action",
+        control: "[Enter] Edit",
+        on: false,
+        status: `${this.refreshSeconds} s`,
+        description: "Time between local status checks and remote fetches",
+        activate: () => {
+          this.themeOpen = false;
+          this.overlay.open({
+            kind: "form",
+            title: "Refresh interval",
+            fields: [{ label: "Seconds", value: String(this.refreshSeconds) }],
+            primary: "Save",
+            onSubmit: ([value], cx) => {
+              const seconds = intervalSeconds(value ?? "");
+              if (seconds === null)
+                return "Enter a whole number from 1 to 2147483 seconds.";
+              localStorage.setItem("git-refresh-seconds", String(seconds));
+              this.refreshSeconds = seconds;
+              this.reschedule(cx);
+              return null;
+            }
+          });
         }
       },
       {
@@ -11883,7 +11919,7 @@ class WorkspacesBox {
 }
 
 // src/main.ts
-var REFRESH_MS = 1e4;
+var FETCH_TIMEOUT_MS = 60000;
 var EMPTY_FACTS = { head: null, identity: null, github: false, remotes: [], stash: false };
 var NEXT_COMMANDS = {
   changes: "changes",
@@ -11952,6 +11988,8 @@ class Session {
   operation = null;
   body = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   active = true;
+  fetching = false;
+  refreshTimer;
   constructor(source, placement, cx) {
     this.source = source;
     this.placement = placement;
@@ -11994,7 +12032,7 @@ class Session {
       commands: () => this.commands
     };
     this.workspaces = new WorkspacesBox(this.services, cx);
-    this.settings = new SettingsTab(cx, (cx) => this.commands.dispatch("update", cx), () => this.commands.update.status());
+    this.settings = new SettingsTab(cx, (cx) => this.commands.dispatch("update", cx), () => this.commands.update.status(), this.overlay, (cx) => this.scheduleRefresh(cx));
     const changes = new ChangesTab(this.services, this.workspaces, cx);
     this.changes = changes;
     this.graph = new GraphTab(this.services, cx, () => this.settings.graph, this.workspaces);
@@ -12011,13 +12049,45 @@ class Session {
     this.listenCommands(cx);
     this.commands.update.watch(cx);
     this.refresh("repository", cx);
-    cx.timer.every(REFRESH_MS, (cx) => {
-      if (this.settings.autoRefresh)
-        this.refresh("changes", cx);
+    this.scheduleRefresh(cx);
+  }
+  scheduleRefresh(cx) {
+    this.refreshTimer?.cancel();
+    this.refreshTimer = cx.timer.every(this.settings.refreshSeconds * 1000, (cx) => {
+      if (!this.active || !this.settings.autoRefresh)
+        return;
+      this.fetchInBackground(cx);
+      this.refresh("changes", cx);
+    });
+  }
+  fetchInBackground(cx) {
+    const repository = this.repository;
+    if (repository?.state !== "ready" || !this.facts.remotes.length || this.fetching || this.operation)
+      return;
+    if (this.context !== JSON.stringify(this.source.current()))
+      return;
+    const on = this.on;
+    this.fetching = true;
+    cx.spawn(async () => {
+      try {
+        await exec6("env", [
+          "GIT_TERMINAL_PROMPT=0",
+          "git",
+          "-c",
+          "credential.interactive=false",
+          "fetch",
+          "--quiet",
+          "--no-auto-maintenance",
+          "--no-write-fetch-head"
+        ], { cwd: repository.root, on, timeout: FETCH_TIMEOUT_MS });
+      } finally {
+        this.fetching = false;
+      }
     });
   }
   close() {
     this.active = false;
+    this.refreshTimer?.cancel();
     this.statusRequest++;
     this.watched = null;
     this.overlay.release();
