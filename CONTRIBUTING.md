@@ -68,7 +68,7 @@ The repository owner updates `RECIPE.md` and `preview.png` for releases. Leave t
 
 ## Release
 
-In GitHub Actions, open **Release**, select **Run workflow** on `main`, and choose `patch`, `minor`, or `major`. The first run publishes `v0.1.0` regardless of the choice. The workflow checks the installable files, runs CI, pushes the version commit and tag together, and publishes the GitHub release with generated notes. If release creation fails after the tag is pushed, re-run the failed job from the same Actions run. If the branch advanced before the push, start a new run from `main`.
+Set `VERSION` in `src/version.ts`, run `bun run build`, and include the version and bundle in a pull request. After merging, run **Release** on `main` in GitHub Actions. The workflow validates the bundle, runs CI, tags the selected commit with the source version, and publishes the bundle with generated release notes. If publication is interrupted, re-run the job for the same commit.
 
 ## Open a pull request
 
