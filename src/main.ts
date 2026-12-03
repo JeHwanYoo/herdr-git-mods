@@ -24,7 +24,7 @@ import {
 import { look, WIDE_COLUMNS } from "./ui/theme.ts";
 import { WorkspacesBox } from "./ui/workspaces.ts";
 
-const REFRESH_MS = 10000;
+const FETCH_TIMEOUT_MS = 60_000;
 
 const EMPTY_FACTS: RepositoryFacts = { head: null, identity: null, github: false, remotes: [], stash: false };
 
@@ -94,6 +94,8 @@ class Session {
   private operation: string | null = null;
   private body: BodySize = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   private active = true;
+  private fetching = false;
+  private refreshTimer?: ReturnType<AsyncContext["timer"]["every"]>;
 
   constructor(
     private readonly source: RepositoryContext,
@@ -142,6 +144,8 @@ class Session {
       cx,
       (cx) => this.commands.dispatch("update", cx),
       () => this.commands.update.status(),
+      this.overlay,
+      (cx) => this.scheduleRefresh(cx),
     );
     const changes = new ChangesTab(this.services, this.workspaces, cx);
     this.changes = changes;
@@ -159,13 +163,49 @@ class Session {
     this.listenCommands(cx);
     this.commands.update.watch(cx);
     this.refresh("repository", cx);
-    cx.timer.every(REFRESH_MS, (cx) => {
-      if (this.settings.autoRefresh) this.refresh("changes", cx);
+    this.scheduleRefresh(cx);
+  }
+
+  private scheduleRefresh(cx: AsyncContext): void {
+    this.refreshTimer?.cancel();
+    this.refreshTimer = cx.timer.every(this.settings.refreshSeconds * 1000, (cx) => {
+      if (!this.active || !this.settings.autoRefresh) return;
+      this.fetchInBackground(cx);
+      this.refresh("changes", cx);
+    });
+  }
+
+  private fetchInBackground(cx: AsyncContext): void {
+    const repository = this.repository;
+    if (repository?.state !== "ready" || !this.facts.remotes.length || this.fetching || this.operation) return;
+    if (this.context !== JSON.stringify(this.source.current())) return;
+    const on = this.on;
+    this.fetching = true;
+    cx.spawn(async () => {
+      try {
+        await exec(
+          "env",
+          [
+            "GIT_TERMINAL_PROMPT=0",
+            "git",
+            "-c",
+            "credential.interactive=false",
+            "fetch",
+            "--quiet",
+            "--no-auto-maintenance",
+            "--no-write-fetch-head",
+          ],
+          { cwd: repository.root, on, timeout: FETCH_TIMEOUT_MS },
+        );
+      } finally {
+        this.fetching = false;
+      }
     });
   }
 
   close(): void {
     this.active = false;
+    this.refreshTimer?.cancel();
     this.statusRequest++;
     this.watched = null;
     this.overlay.release();
