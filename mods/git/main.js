@@ -3490,9 +3490,9 @@ import { div as div8 } from "gpui-kit";
 
 // src/git/files.ts
 var CONTENT_RESULT_LIMIT = 1000;
-async function readFiles(git) {
+async function readFiles(git, excludeIgnored = true) {
   const results = await Promise.all([
-    git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
+    git(["ls-files", "-z", "--cached", "--others", ...excludeIgnored ? ["--exclude-standard"] : []]),
     git(["diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--find-renames", "--no-ext-diff"])
   ]);
   for (const result of results)
@@ -3559,17 +3559,17 @@ function matchRange(text, query, ignoreCase) {
   const index = ignoreCase ? text.toLowerCase().indexOf(query.toLowerCase()) : text.indexOf(query);
   return index < 0 ? [0, 0] : [index, index + query.length];
 }
-async function searchContents(git, query) {
+async function searchContents(git, query, excludeIgnored = true) {
   if (!query.trim())
     return [];
-  const paths = await readFiles(git);
+  const paths = await readFiles(git, excludeIgnored);
   const matches = [];
   for (let offset = 0;offset < paths.length && matches.length < CONTENT_RESULT_LIMIT; offset += 512) {
-    matches.push(...await searchBatch(git, query, paths.slice(offset, offset + 512), CONTENT_RESULT_LIMIT - matches.length));
+    matches.push(...await searchBatch(git, query, paths.slice(offset, offset + 512), CONTENT_RESULT_LIMIT - matches.length, excludeIgnored));
   }
   return matches;
 }
-async function searchBatch(git, query, paths, limit) {
+async function searchBatch(git, query, paths, limit, excludeIgnored) {
   const ignoreCase = query === query.toLowerCase();
   const result = await git([
     "--literal-pathspecs",
@@ -3586,7 +3586,7 @@ async function searchBatch(git, query, paths, limit) {
     "-H",
     ignoreCase ? "--ignore-case" : "--no-ignore-case",
     "--untracked",
-    "--exclude-standard",
+    excludeIgnored ? "--exclude-standard" : "--no-exclude-standard",
     "-I",
     "-n",
     "-z",
@@ -7843,7 +7843,7 @@ Resolve conflicts, then use: ${recovery}` : ""}`;
 }
 
 // src/ui/explorer.ts
-import { h_flex as h_flex15, InputState as InputState3, v_flex as v_flex17 } from "gpui-base";
+import { Button as Button4, h_flex as h_flex15, InputState as InputState3, v_flex as v_flex17 } from "gpui-base";
 import { div as div19 } from "gpui-kit";
 
 // src/ui/explorer/image.ts
@@ -8035,9 +8035,6 @@ async function readPreview(git, root, on, file, newFile) {
 
 // src/ui/explorer/search.ts
 var PATH_RESULT_LIMIT = 200;
-function visible(path) {
-  return !path.split("/").some((part) => part.startsWith("."));
-}
 function fuzzySpread(haystack, needle) {
   const wanted = [...needle];
   let next = 0;
@@ -8091,8 +8088,6 @@ function rankPaths(paths, query) {
   const needle = query.toLowerCase();
   const ranked = [];
   for (const path of paths) {
-    if (!visible(path))
-      continue;
     const entry = rankPath(path, needle);
     if (entry)
       ranked.push(entry);
@@ -8107,9 +8102,14 @@ function rankPaths(paths, query) {
   });
   return ranked.slice(0, PATH_RESULT_LIMIT).map((entry) => entry.result);
 }
-async function searchLines(git, query) {
-  const matches = await searchContents(git, query);
-  return matches.filter((match) => visible(match.path)).map((match) => ({ path: match.path, line: match.line, range: [match.start, match.end], type: "content" }));
+async function searchLines(git, query, excludeIgnored) {
+  const matches = await searchContents(git, query, excludeIgnored);
+  return matches.map((match) => ({
+    path: match.path,
+    line: match.line,
+    range: [match.start, match.end],
+    type: "content"
+  }));
 }
 function resultRows(results) {
   const found = results.findIndex((result) => result.type === "content");
@@ -8232,6 +8232,7 @@ class FilesTab {
   active = false;
   pane = "explorer";
   root = null;
+  excludeIgnored = true;
   files = null;
   tree = null;
   rows = [];
@@ -8391,9 +8392,10 @@ class FilesTab {
     if (!git || !root)
       return;
     const request = ++this.listRequest;
+    const excludeIgnored = this.excludeIgnored;
     cx.spawn(async (cx) => {
       try {
-        const files = await readFiles(git);
+        const files = await readFiles(git, excludeIgnored);
         if (request !== this.listRequest || root !== this.root)
           return;
         this.files = files;
@@ -8594,15 +8596,16 @@ class FilesTab {
       return;
     }
     const root = this.root;
+    const excludeIgnored = this.excludeIgnored;
     const current = () => request === this.searchRequest && root === this.root;
     cx.spawn(async (cx) => {
       try {
-        const paths = rankPaths(this.files ?? await readFiles(git), query);
+        const paths = rankPaths(this.files ?? await readFiles(git, excludeIgnored), query);
         if (!current())
           return;
         this.applyResults(paths, false, cx);
         cx.notify();
-        const lines = await searchLines(git, query);
+        const lines = await searchLines(git, query, excludeIgnored);
         if (!current())
           return;
         this.filter.error = null;
@@ -8813,8 +8816,23 @@ class FilesTab {
   scrollHorizontal(delta) {
     this.horizontal = Math.max(0, Math.min(this.maxHorizontal(), this.horizontal + delta));
   }
+  toggleIgnored(cx) {
+    this.excludeIgnored = !this.excludeIgnored;
+    this.files = null;
+    this.clearPreview();
+    this.requestFiles(cx);
+    if (this.applied()) {
+      this.filter = emptyFilter();
+      this.editFilter(cx);
+    }
+    cx.notify();
+  }
   treeFrame(look, id, title, body) {
-    return box(look, { id, title, focused: this.paneFocused("explorer") }, v_flex17().id(`${id}-body`).flex_1().min_h(0).min_w(0).track_focus(this.treeHandle).on_key_down((event, cx) => this.explorerKey(event, cx)).on_mouse_down("left", (_, cx) => {
+    const heading = h_flex15().flex_1().min_w(0).gap(6).text_size(Math.max(10, look.size - 2)).child(div19().flex_1().min_w(0).truncate().font_weight(600).child(title.toUpperCase())).child(Button4.new(`${id}-exclude-ignored`).accessibility_label(`Exclude .gitignore files (${this.excludeIgnored ? "on" : "off"})`).flex_none().px(3).text_color(this.excludeIgnored ? look.t.accentText : look.t.secondary).hover((style) => style.bg(look.t.hover)).child(`${this.excludeIgnored ? "[✓]" : "[ ]"} Exclude .gitignore`).on_click((_, cx) => {
+      cx.stop_propagation();
+      this.toggleIgnored(cx);
+    }));
+    return box(look, { id, title: heading, focused: this.paneFocused("explorer") }, v_flex17().id(`${id}-body`).flex_1().min_h(0).min_w(0).track_focus(this.treeHandle).on_key_down((event, cx) => this.explorerKey(event, cx)).on_mouse_down("left", (_, cx) => {
       this.setPane("explorer");
       cx.notify();
     }).on_size_change((size, cx) => {
@@ -11077,7 +11095,7 @@ class SettingsTab {
 }
 
 // src/ui/workspaces.ts
-import { Button as Button4, h_flex as h_flex23 } from "gpui-base";
+import { Button as Button5, h_flex as h_flex23 } from "gpui-base";
 import {
   div as div27
 } from "gpui-kit";
@@ -11791,7 +11809,7 @@ class WorkspacesBox {
     result.child(content);
     const actions = row.kind.type === "project" && (focusedRow || this.hovered === index) && this.width > 3;
     if (actions)
-      result.child(Button4.new(`git-workspace-remove-${index}`).accessibility_label("Remove Project").flex_none().h(look.row).text_color(t.error).hover((style) => style.bg(t.hover)).child("[-]").on_click((_, cx) => {
+      result.child(Button5.new(`git-workspace-remove-${index}`).accessibility_label("Remove Project").flex_none().h(look.row).text_color(t.error).hover((style) => style.bg(t.hover)).child("[-]").on_click((_, cx) => {
         cx.stop_propagation();
         this.selected = index;
         this.removeProject(cx);
@@ -11874,7 +11892,7 @@ class WorkspacesBox {
   addButton(look) {
     const { t } = look;
     const wide = this.width >= ADD_WIDE;
-    return Button4.new("git-workspace-add").accessibility_label("Add Project").flex_none().h(look.row).px(6).items_center().border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(t.accentText).font_weight(600).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).child(wide ? "+ ADD PROJECT" : "+").on_click((_, cx) => {
+    return Button5.new("git-workspace-add").accessibility_label("Add Project").flex_none().h(look.row).px(6).items_center().border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(t.accentText).font_weight(600).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).child(wide ? "+ ADD PROJECT" : "+").on_click((_, cx) => {
       cx.stop_propagation();
       this.add(cx);
       cx.notify();

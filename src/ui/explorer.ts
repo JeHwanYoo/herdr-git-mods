@@ -1,4 +1,4 @@
-import { h_flex, InputState, v_flex } from "gpui-base";
+import { Button, h_flex, InputState, v_flex } from "gpui-base";
 import { type AsyncContext, type Context, div, type Element, type FocusHandle, type KeyEvent } from "gpui-kit";
 import { fileLanguage, readFiles } from "../git/files.ts";
 import { lineNumbersText, openCopySelection, SelectionBlame } from "./changes/review.ts";
@@ -54,6 +54,7 @@ export class FilesTab implements TabView {
   private active = false;
   private pane: Pane = "explorer";
   private root: string | null = null;
+  private excludeIgnored = true;
   private files: string[] | null = null;
   private tree: PathTree | null = null;
   private rows: PathRow[] = [];
@@ -227,9 +228,10 @@ export class FilesTab implements TabView {
     const root = this.root;
     if (!git || !root) return;
     const request = ++this.listRequest;
+    const excludeIgnored = this.excludeIgnored;
     cx.spawn(async (cx) => {
       try {
-        const files = await readFiles(git);
+        const files = await readFiles(git, excludeIgnored);
         if (request !== this.listRequest || root !== this.root) return;
         this.files = files;
         this.tree = new PathTree(files);
@@ -421,14 +423,15 @@ export class FilesTab implements TabView {
       return;
     }
     const root = this.root;
+    const excludeIgnored = this.excludeIgnored;
     const current = () => request === this.searchRequest && root === this.root;
     cx.spawn(async (cx) => {
       try {
-        const paths = rankPaths(this.files ?? (await readFiles(git)), query);
+        const paths = rankPaths(this.files ?? (await readFiles(git, excludeIgnored)), query);
         if (!current()) return;
         this.applyResults(paths, false, cx);
         cx.notify();
-        const lines = await searchLines(git, query);
+        const lines = await searchLines(git, query, excludeIgnored);
         if (!current()) return;
         this.filter.error = null;
         this.applyResults([...paths, ...lines], true, cx);
@@ -653,10 +656,41 @@ export class FilesTab implements TabView {
     this.horizontal = Math.max(0, Math.min(this.maxHorizontal(), this.horizontal + delta));
   }
 
-  private treeFrame(look: Look, id: string, title: string | Element, body: Element): Element {
+  private toggleIgnored(cx: AsyncContext): void {
+    this.excludeIgnored = !this.excludeIgnored;
+    this.files = null;
+    this.clearPreview();
+    this.requestFiles(cx);
+    if (this.applied()) {
+      this.filter = emptyFilter();
+      this.editFilter(cx);
+    }
+    cx.notify();
+  }
+
+  private treeFrame(look: Look, id: string, title: string, body: Element): Element {
+    const heading = h_flex()
+      .flex_1()
+      .min_w(0)
+      .gap(6)
+      .text_size(Math.max(10, look.size - 2))
+      .child(div().flex_1().min_w(0).truncate().font_weight(600).child(title.toUpperCase()))
+      .child(
+        Button.new(`${id}-exclude-ignored`)
+          .accessibility_label(`Exclude .gitignore files (${this.excludeIgnored ? "on" : "off"})`)
+          .flex_none()
+          .px(3)
+          .text_color(this.excludeIgnored ? look.t.accentText : look.t.secondary)
+          .hover((style) => style.bg(look.t.hover))
+          .child(`${this.excludeIgnored ? "[✓]" : "[ ]"} Exclude .gitignore`)
+          .on_click((_, cx) => {
+            cx.stop_propagation();
+            this.toggleIgnored(cx);
+          }),
+      );
     return box(
       look,
-      { id, title, focused: this.paneFocused("explorer") },
+      { id, title: heading, focused: this.paneFocused("explorer") },
       v_flex()
         .id(`${id}-body`)
         .flex_1()
