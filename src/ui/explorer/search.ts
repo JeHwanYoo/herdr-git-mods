@@ -14,10 +14,6 @@ export interface SearchResult {
 
 export type ResultRow = { kind: "group"; label: string; count: number } | { kind: "result"; index: number };
 
-function visible(path: string): boolean {
-  return !path.split("/").some((part) => part.startsWith("."));
-}
-
 function fuzzySpread(haystack: string, needle: string): number | null {
   const wanted = [...needle];
   let next = 0;
@@ -69,7 +65,6 @@ export function rankPaths(paths: readonly string[], query: string): SearchResult
   const needle = query.toLowerCase();
   const ranked: Ranked[] = [];
   for (const path of paths) {
-    if (!visible(path)) continue;
     const entry = rankPath(path, needle);
     if (entry) ranked.push(entry);
   }
@@ -83,11 +78,14 @@ export function rankPaths(paths: readonly string[], query: string): SearchResult
   return ranked.slice(0, PATH_RESULT_LIMIT).map((entry) => entry.result);
 }
 
-export async function searchLines(git: RunGit, query: string): Promise<SearchResult[]> {
-  const matches = await searchContents(git, query);
-  return matches
-    .filter((match) => visible(match.path))
-    .map((match) => ({ path: match.path, line: match.line, range: [match.start, match.end], type: "content" }));
+export async function searchLines(git: RunGit, query: string, excludeIgnored: boolean): Promise<SearchResult[]> {
+  const matches = await searchContents(git, query, excludeIgnored);
+  return matches.map((match) => ({
+    path: match.path,
+    line: match.line,
+    range: [match.start, match.end],
+    type: "content",
+  }));
 }
 
 export function resultRows(results: readonly SearchResult[]): ResultRow[] {

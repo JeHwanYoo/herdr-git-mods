@@ -2,9 +2,9 @@ import type { RunGit } from "./repository.ts";
 
 const CONTENT_RESULT_LIMIT = 1000;
 
-export async function readFiles(git: RunGit): Promise<string[]> {
+export async function readFiles(git: RunGit, excludeIgnored = true): Promise<string[]> {
   const results = await Promise.all([
-    git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
+    git(["ls-files", "-z", "--cached", "--others", ...(excludeIgnored ? ["--exclude-standard"] : [])]),
     git(["diff", "--cached", "--name-only", "-z", "--diff-filter=D", "--find-renames", "--no-ext-diff"]),
   ]);
   for (const result of results) if (result.code !== 0) throw new Error(result.stderr || "Cannot list repository files");
@@ -101,19 +101,31 @@ function matchRange(text: string, query: string, ignoreCase: boolean): [number, 
   return index < 0 ? [0, 0] : [index, index + query.length];
 }
 
-export async function searchContents(git: RunGit, query: string): Promise<ContentMatch[]> {
+export async function searchContents(git: RunGit, query: string, excludeIgnored = true): Promise<ContentMatch[]> {
   if (!query.trim()) return [];
-  const paths = await readFiles(git);
+  const paths = await readFiles(git, excludeIgnored);
   const matches: ContentMatch[] = [];
   for (let offset = 0; offset < paths.length && matches.length < CONTENT_RESULT_LIMIT; offset += 512) {
     matches.push(
-      ...(await searchBatch(git, query, paths.slice(offset, offset + 512), CONTENT_RESULT_LIMIT - matches.length)),
+      ...(await searchBatch(
+        git,
+        query,
+        paths.slice(offset, offset + 512),
+        CONTENT_RESULT_LIMIT - matches.length,
+        excludeIgnored,
+      )),
     );
   }
   return matches;
 }
 
-async function searchBatch(git: RunGit, query: string, paths: string[], limit: number): Promise<ContentMatch[]> {
+async function searchBatch(
+  git: RunGit,
+  query: string,
+  paths: string[],
+  limit: number,
+  excludeIgnored: boolean,
+): Promise<ContentMatch[]> {
   const ignoreCase = query === query.toLowerCase();
   const result = await git([
     "--literal-pathspecs",
@@ -130,7 +142,7 @@ async function searchBatch(git: RunGit, query: string, paths: string[], limit: n
     "-H",
     ignoreCase ? "--ignore-case" : "--no-ignore-case",
     "--untracked",
-    "--exclude-standard",
+    excludeIgnored ? "--exclude-standard" : "--no-exclude-standard",
     "-I",
     "-n",
     "-z",

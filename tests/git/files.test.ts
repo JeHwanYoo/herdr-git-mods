@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readLineChanges, readLineHistory, searchContents } from "../../src/git/files.ts";
+import { readFiles, readLineChanges, readLineHistory, searchContents } from "../../src/git/files.ts";
 import type { GitResult } from "../../src/git/repository.ts";
 
 const ENV = {
@@ -72,6 +72,24 @@ test("line history lists the commits that touched the selected lines, newest fir
   expect(history.map((entry) => entry.summary)).toEqual(["Shout beta", "base"]);
   expect(history[0]?.author).toBe("Test");
   expect(history[0]?.patch).toContain("+BETA");
+});
+
+test("file browsing and search include ignored files and skip Git metadata", async () => {
+  const dir = await repo(".gitignore", ".generated/\nnode_modules/\n");
+  const runner = (args: string[]) => git(dir, args);
+  for (const folder of [".generated", "node_modules"]) {
+    await mkdir(join(dir, folder));
+    await writeFile(join(dir, folder, "file.txt"), "fixture needle\n");
+  }
+  await writeFile(join(dir, ".git", "fixture.txt"), "fixture needle\n");
+
+  expect(await readFiles(runner)).toEqual([".gitignore"]);
+  expect(await searchContents(runner, "fixture needle")).toEqual([]);
+  expect(await readFiles(runner, false)).toEqual([".generated/file.txt", ".gitignore", "node_modules/file.txt"]);
+  expect((await searchContents(runner, "fixture needle", false)).map((match) => match.path)).toEqual([
+    ".generated/file.txt",
+    "node_modules/file.txt",
+  ]);
 });
 
 test("content search is smart-case and reports where the query sits in each line", async () => {
