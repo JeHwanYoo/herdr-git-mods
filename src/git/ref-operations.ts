@@ -25,6 +25,32 @@ export function branchName(reference: string): string {
   return reference;
 }
 
+export async function readTagNames(git: RunGit): Promise<string[]> {
+  const output = await must(git, ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)", "refs/tags/"]);
+  return output.split("\n").filter(Boolean);
+}
+
+export async function readDefaultBranches(git: RunGit): Promise<Set<string>> {
+  const output = await must(git, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/"]);
+  const defaults = new Set<string>();
+  for (const line of output.split("\n")) {
+    const [reference = "", target = ""] = line.split("\0");
+    if (!reference.endsWith("/HEAD")) continue;
+    const remote = reference.slice(0, -"HEAD".length);
+    if (target.startsWith(remote)) defaults.add(target.slice(remote.length));
+  }
+  if (defaults.size === 0) {
+    const initial = await git(["config", "--get", "init.defaultBranch"]);
+    if (initial.code === 0 && initial.stdout.trim()) defaults.add(initial.stdout.trim());
+    else if (initial.code !== 1) throw new Error(initial.stderr.trim() || "Could not read the default branch.");
+    else {
+      defaults.add("main");
+      defaults.add("master");
+    }
+  }
+  return defaults;
+}
+
 export async function readBranches(git: RunGit): Promise<BranchInfo[]> {
   const output = await must(git, [
     "for-each-ref",

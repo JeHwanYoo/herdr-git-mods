@@ -1,7 +1,7 @@
 // Herdr Git Mods v0.5.0
 
 // src/main.ts
-import { v_flex as v_flex24 } from "gpui-base";
+import { v_flex as v_flex25 } from "gpui-base";
 import { div as div28, View } from "gpui-kit";
 import { exec as exec6, nextCommand, watchFolder } from "herdr";
 
@@ -4854,6 +4854,88 @@ ${paths.slice(0, 5).join(`
   }
 }
 
+// src/git/ref-operations.ts
+async function must(git, args) {
+  const result = await git(args);
+  if (result.code !== 0)
+    throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
+  return result.stdout;
+}
+function branchName(reference) {
+  for (const prefix of ["refs/heads/", "refs/remotes/"])
+    if (reference.startsWith(prefix))
+      return reference.slice(prefix.length);
+  return reference;
+}
+async function readTagNames(git) {
+  const output = await must(git, ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)", "refs/tags/"]);
+  return output.split(`
+`).filter(Boolean);
+}
+async function readDefaultBranches(git) {
+  const output = await must(git, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/"]);
+  const defaults = new Set;
+  for (const line of output.split(`
+`)) {
+    const [reference = "", target = ""] = line.split("\x00");
+    if (!reference.endsWith("/HEAD"))
+      continue;
+    const remote = reference.slice(0, -"HEAD".length);
+    if (target.startsWith(remote))
+      defaults.add(target.slice(remote.length));
+  }
+  if (defaults.size === 0) {
+    const initial = await git(["config", "--get", "init.defaultBranch"]);
+    if (initial.code === 0 && initial.stdout.trim())
+      defaults.add(initial.stdout.trim());
+    else if (initial.code !== 1)
+      throw new Error(initial.stderr.trim() || "Could not read the default branch.");
+    else {
+      defaults.add("main");
+      defaults.add("master");
+    }
+  }
+  return defaults;
+}
+async function readBranches(git) {
+  const output = await must(git, [
+    "for-each-ref",
+    "--sort=refname",
+    "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(symref)%00%(worktreepath)",
+    "refs/heads/",
+    "refs/remotes/"
+  ]);
+  const branches = [];
+  for (const line of output.split(`
+`)) {
+    const [reference = "", commit = "", head = "", symref = "", worktree = ""] = line.split("\x00");
+    if (!reference || !commit || symref)
+      continue;
+    branches.push({ reference, commit, current: head === "*", worktree: worktree || null });
+  }
+  return branches.sort((left, right) => Number(!left.current) - Number(!right.current) || Number(!left.reference.startsWith("refs/heads/")) - Number(!right.reference.startsWith("refs/heads/")) || branchName(left.reference).localeCompare(branchName(right.reference)));
+}
+async function readBranchTargets2(git) {
+  const output = await must(git, [
+    "for-each-ref",
+    "--sort=refname",
+    "--format=%(refname)%00%(refname:short)%00%(objectname)",
+    "refs/heads",
+    "refs/remotes"
+  ]);
+  const targets = [];
+  for (const line of output.split(`
+`)) {
+    const [reference = "", name = "", commit = ""] = line.split("\x00");
+    if (!reference || !name || !commit)
+      continue;
+    if (reference.startsWith("refs/remotes/") && name.endsWith("/HEAD"))
+      continue;
+    targets.push({ name, reference, commit });
+  }
+  return targets;
+}
+
 // src/git/workflows.ts
 function local(reference) {
   return reference.startsWith("refs/heads/") ? reference.slice("refs/heads/".length) : reference;
@@ -4871,7 +4953,7 @@ function refArgs(operation) {
     case "rename-branch":
       return ["branch", "-m", "--", local(operation.reference), operation.name];
     case "delete-branch":
-      return ["branch", "-d", "--", local(operation.reference)];
+      return ["branch", operation.force ? "-D" : "-d", "--", local(operation.reference)];
     case "create-tag":
       return ["tag", "--", operation.name, operation.commit];
     case "checkout-commit":
@@ -4902,15 +4984,21 @@ function remoteArgs(operation) {
   switch (operation.kind) {
     case "commit":
       return ["commit", ...operation.amend ? ["--amend"] : [], "-m", operation.message];
-    case "push":
+    case "push": {
+      const branch = `refs/heads/${operation.branch}`;
+      const tags = operation.tags?.kind === "selected" ? operation.tags.names : [];
       return [
         "push",
-        ...operation.force ? ["--force-with-lease"] : [],
+        ...operation.force ? [`--force-with-lease=${branch}`] : [],
+        "--no-follow-tags",
+        ...operation.tags?.kind === "all" ? ["--tags"] : [],
         "--set-upstream",
         "--",
         operation.remote,
-        `HEAD:refs/heads/${operation.branch}`
+        `HEAD:${branch}`,
+        ...tags.map((name) => `refs/tags/${name}:refs/tags/${name}`)
       ];
+    }
     case "add-remote":
       return ["remote", "add", "--", operation.name, operation.url];
     case "remove-remote":
@@ -4923,7 +5011,15 @@ function operationArgs(operation) {
   return FIXED[operation.kind] ?? refArgs(operation) ?? historyArgs(operation) ?? remoteArgs(operation) ?? [];
 }
 function operationPreview(operation) {
-  return `git ${operationArgs(operation).join(" ")}`;
+  if (operation.kind === "rename-tag")
+    return `Rename local tag ${operation.name} to ${operation.next}`;
+  if (operation.kind === "delete-tag")
+    return `Delete local tag ${operation.name}`;
+  const command = `git ${operationArgs(operation).join(" ")}`;
+  if (operation.kind === "delete-branch" && operation.removeWorktree)
+    return `git worktree remove -- "${operation.removeWorktree}"
+${command}`;
+  return command;
 }
 function recoveryCommands(operation) {
   if (operation.kind === "rebase")
@@ -4938,80 +5034,175 @@ async function read(git, args) {
   const result = await git(args);
   return result.code === 0 ? result.stdout.trim() : null;
 }
-async function must(git, args) {
+async function must2(git, args) {
   const result = await git(args);
   if (result.code !== 0)
     throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
   return result.stdout.trim();
 }
 async function remoteNames(git) {
-  return (await must(git, ["remote"])).split(`
+  return (await must2(git, ["remote"])).split(`
 `).filter(Boolean);
 }
 async function untrackedContent(git) {
-  const paths = (await must(git, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\x00").filter(Boolean);
+  const paths = (await must2(git, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\x00").filter(Boolean);
   const hashes = [];
   for (let index = 0;index < paths.length; index += 100)
-    hashes.push(await must(git, ["hash-object", "--no-filters", "--", ...paths.slice(index, index + 100)]));
+    hashes.push(await must2(git, ["hash-object", "--no-filters", "--", ...paths.slice(index, index + 100)]));
   return hashes;
 }
 async function fingerprint(git) {
   return JSON.stringify([
     await read(git, ["rev-parse", "--verify", "HEAD"]),
     await read(git, ["symbolic-ref", "--quiet", "HEAD"]),
-    await must(git, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-    await must(git, ["diff", "--binary", "--no-ext-diff"]),
-    await must(git, ["diff", "--cached", "--binary", "--no-ext-diff"]),
+    await must2(git, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
+    await must2(git, ["diff", "--binary", "--no-ext-diff"]),
+    await must2(git, ["diff", "--cached", "--binary", "--no-ext-diff"]),
     await untrackedContent(git)
   ]);
+}
+
+class RefChangedError extends Error {
+}
+async function checkBranch(git, operation, allowWorktree = false) {
+  if (!operation.reference.startsWith("refs/heads/"))
+    throw new Error("Only local branches can be changed.");
+  const record = await must2(git, [
+    "for-each-ref",
+    "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(worktreepath)%00%(upstream)",
+    operation.reference
+  ]);
+  const row = record.split(`
+`).find((line) => line.startsWith(`${operation.reference}\x00`));
+  const [, commit = "", head = "", worktree = "", upstream = ""] = (row ?? "").split("\x00");
+  if (!commit)
+    throw new RefChangedError("This branch has already been deleted.");
+  if (commit !== operation.expected)
+    throw new RefChangedError("Branch changed since the graph was loaded. Refresh and try again.");
+  if (operation.protectDefault && (await readDefaultBranches(git)).has(branchName(operation.reference)))
+    throw new Error("The default branch cannot be renamed or deleted.");
+  const current = head === "*";
+  if (operation.kind === "delete-branch" && (current || !allowWorktree && worktree))
+    throw new Error(`Cannot delete a branch checked out in a worktree.${worktree ? `
+${worktree}` : ""}`);
+  if (operation.kind === "rename-branch" && !current && worktree)
+    throw new Error(`Cannot rename a branch checked out in another worktree.
+${worktree}`);
+  return { upstream, worktree };
+}
+async function checkRemovableWorktree(git, reference, path) {
+  const output = await must2(git, ["worktree", "list", "--porcelain", "-z"]);
+  const entries = output.split("\x00\x00").map((entry) => entry.split("\x00"));
+  if (entries[0]?.[0] === `worktree ${path}`)
+    throw new Error("The primary worktree cannot be removed.");
+  const matches = entries.filter((fields) => fields.includes(`branch ${reference}`));
+  if (matches.length !== 1 || matches[0]?.[0] !== `worktree ${path}`)
+    throw new Error("The branch worktree changed. Refresh and try again.");
+  if (matches[0].some((field) => field === "locked" || field.startsWith("locked ")))
+    throw new Error(`The worktree is locked.
+${path}`);
+}
+async function reviewGraphBranchAction(git, operation) {
+  const { upstream, worktree } = await checkBranch(git, operation, true);
+  if (operation.kind === "rename-branch")
+    return { needsForce: false };
+  if (worktree)
+    await checkRemovableWorktree(git, operation.reference, worktree);
+  return { needsForce: await branchNeedsForce(git, operation.expected, upstream), ...worktree ? { worktree } : {} };
+}
+async function branchNeedsForce(git, commit, upstream) {
+  const tracked = upstream ? await read(git, ["rev-parse", "--verify", "--quiet", `${upstream}^{commit}`]) : null;
+  const base = tracked ?? await must2(git, ["rev-parse", "--verify", "HEAD"]);
+  const merged = await git(["merge-base", "--is-ancestor", commit, base]);
+  if (merged.code > 1)
+    throw new Error(merged.stderr.trim() || "Could not check whether the branch is merged.");
+  return merged.code === 1;
 }
 async function branchGuard(git, operation) {
   if (operation.kind !== "rename-branch" && operation.kind !== "delete-branch")
     return;
-  if (!operation.reference.startsWith("refs/heads/"))
-    throw new Error("Only local branches can be changed.");
-  const record = await read(git, [
-    "for-each-ref",
-    "--format=%(objectname)%00%(HEAD)%00%(worktreepath)",
-    operation.reference
-  ]);
-  const [commit = "", head = "", worktree = ""] = (record ?? "").split("\x00");
-  if (commit !== operation.expected)
-    throw new Error("Branch changed or no longer exists. Refresh and try again.");
-  const current = head === "*";
-  if (operation.kind === "delete-branch") {
-    if (current || worktree)
-      throw new Error("Cannot delete a branch checked out in a worktree.");
+  await checkBranch(git, operation);
+  if (operation.kind === "delete-branch")
     return;
-  }
-  if (!current && worktree)
-    throw new Error("Cannot rename a branch checked out in another worktree.");
   if (operation.name === local(operation.reference))
     throw new Error("Enter a different branch name.");
-  await must(git, ["check-ref-format", `refs/heads/${operation.name}`]);
+  await must2(git, ["check-ref-format", `refs/heads/${operation.name}`]);
+}
+async function guardPush(git, operation) {
+  if (operation.tags?.kind === "selected") {
+    for (const name of operation.tags.names) {
+      const tag = `refs/tags/${name}`;
+      await must2(git, ["check-ref-format", tag]);
+      if (!await read(git, ["show-ref", "--verify", "--hash", tag]))
+        throw new Error(`The selected local tag ${name} no longer exists.`);
+    }
+  }
+  if (await read(git, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== operation.branch)
+    throw new Error("Push stopped because the current branch changed. Try again.");
+  if (!(await remoteNames(git)).includes(operation.remote))
+    throw new Error("The selected remote no longer exists. Try again.");
 }
 async function guard(git, operation) {
   if (operation.kind === "discard-tracked" && await read(git, ["rev-parse", "HEAD"]) !== operation.head)
     throw new Error("Discard stopped because HEAD changed. Refresh and try again.");
-  if (operation.kind === "push") {
-    if (await read(git, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== operation.branch)
-      throw new Error("Push stopped because the current branch changed. Try again.");
-    if (!(await remoteNames(git)).includes(operation.remote))
-      throw new Error("The selected remote no longer exists. Try again.");
-  }
+  if (operation.kind === "push")
+    await guardPush(git, operation);
   if (operation.kind === "reset" && (await read(git, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== operation.branch || await read(git, ["rev-parse", "--verify", "HEAD"]) !== operation.head))
     throw new Error("Reset stopped because the current branch or HEAD changed. Refresh and try again.");
   await branchGuard(git, operation);
 }
 async function verifyDiscard2(git, head) {
-  const remaining = await must(git, ["diff", "--name-only", "--ignore-submodules=dirty", head, "--"]);
-  const staged = await must(git, ["diff", "--cached", "--name-only", head, "--"]);
+  const remaining = await must2(git, ["diff", "--name-only", "--ignore-submodules=dirty", head, "--"]);
+  const staged = await must2(git, ["diff", "--cached", "--name-only", head, "--"]);
   if (remaining || staged)
     throw new Error(`Discard incomplete. Tracked changes remain. Filename case collisions require a case-sensitive filesystem; concurrent edits can also leave changes.
 Some files may already have been restored. Review the file list.
 
 ${remaining}
 ${staged}`.trimEnd());
+}
+async function removeReviewedWorktree(git, operation, path) {
+  const { upstream, worktree } = await checkBranch(git, operation, true);
+  if (worktree !== path)
+    throw new Error("The branch worktree changed. Refresh and try again.");
+  await checkRemovableWorktree(git, operation.reference, path);
+  if (!operation.force && await branchNeedsForce(git, operation.expected, upstream))
+    throw new Error("The branch is no longer fully merged. Review the deletion again.");
+  await must2(git, ["worktree", "remove", "--", path]);
+}
+async function readTagObject(git, name, commit) {
+  const ref = `refs/tags/${name}`;
+  const record = await must2(git, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]);
+  const row = record.split(`
+`).find((line) => line.startsWith(`${ref}\x00`));
+  const [, object, symbolic] = (row ?? "").split("\x00");
+  if (!object)
+    throw new RefChangedError("This tag has already been deleted.");
+  if (symbolic)
+    throw new Error("Symbolic tags cannot be edited.");
+  if (await read(git, ["rev-parse", "--verify", `${object}^{commit}`]) !== commit)
+    throw new RefChangedError("This tag moved to another commit. Refresh and try again.");
+  return object;
+}
+async function editTag(git, operation) {
+  const ref = `refs/tags/${operation.name}`;
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(operation.expected))
+    throw new Error("Invalid tag object.");
+  await must2(git, ["check-ref-format", ref]);
+  if (operation.kind === "delete-tag") {
+    await must2(git, ["update-ref", "--no-deref", "-d", ref, operation.expected]);
+    return `Deleted local tag ${operation.name}.`;
+  }
+  const next = `refs/tags/${operation.next}`;
+  await must2(git, ["check-ref-format", next]);
+  await must2(git, [
+    "-c",
+    String.raw`alias.herdr-update-refs=!f() { printf "%s\n" "$@" | git update-ref --no-deref --stdin; }; f`,
+    "herdr-update-refs",
+    `create ${next} ${operation.expected}`,
+    `delete ${ref} ${operation.expected}`
+  ]);
+  return `Renamed local tag ${operation.name} to ${operation.next}.`;
 }
 
 class ReviewedOperation {
@@ -5030,7 +5221,23 @@ class ReviewedOperation {
   async run(git) {
     if (this.snapshot !== null && await fingerprint(git) !== this.snapshot)
       throw new Error("Repository changed after review; review the operation again.");
+    const operation = this.operation;
+    const worktree = operation.kind === "delete-branch" ? operation.removeWorktree : undefined;
+    if (operation.kind === "delete-branch" && worktree)
+      await removeReviewedWorktree(git, operation, worktree);
+    try {
+      return await this.apply(git);
+    } catch (error) {
+      if (!worktree)
+        throw error;
+      throw new Error(`Removed worktree ${worktree}. Branch deletion failed.
+${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  async apply(git) {
     await guard(git, this.operation);
+    if (this.operation.kind === "rename-tag" || this.operation.kind === "delete-tag")
+      return editTag(git, this.operation);
     const result = await git(["-c", "core.editor=true", ...operationArgs(this.operation)]);
     const stdout = result.stdout.trim();
     const stderr = result.stderr.trim();
@@ -5050,7 +5257,7 @@ async function validateName(git, kind, name) {
   return result.stderr.trim() || `'${name}' is not a valid ${kind} name`;
 }
 async function headMessage(git) {
-  return (await must(git, ["log", "-1", "--format=%B"])).trimEnd();
+  return (await must2(git, ["log", "-1", "--format=%B"])).trimEnd();
 }
 async function commitSubject(git, sha) {
   return read(git, ["show", "-s", "--format=%s", "--end-of-options", sha]);
@@ -5059,58 +5266,6 @@ async function commitSubject(git, sha) {
 // src/ui/commands/branch.ts
 import { h_flex as h_flex10, v_flex as v_flex10 } from "gpui-base";
 import { div as div11 } from "gpui-kit";
-
-// src/git/ref-operations.ts
-async function must2(git, args) {
-  const result = await git(args);
-  if (result.code !== 0)
-    throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
-  return result.stdout;
-}
-function branchName(reference) {
-  for (const prefix of ["refs/heads/", "refs/remotes/"])
-    if (reference.startsWith(prefix))
-      return reference.slice(prefix.length);
-  return reference;
-}
-async function readBranches(git) {
-  const output = await must2(git, [
-    "for-each-ref",
-    "--sort=refname",
-    "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(symref)%00%(worktreepath)",
-    "refs/heads/",
-    "refs/remotes/"
-  ]);
-  const branches = [];
-  for (const line of output.split(`
-`)) {
-    const [reference = "", commit = "", head = "", symref = "", worktree = ""] = line.split("\x00");
-    if (!reference || !commit || symref)
-      continue;
-    branches.push({ reference, commit, current: head === "*", worktree: worktree || null });
-  }
-  return branches.sort((left, right) => Number(!left.current) - Number(!right.current) || Number(!left.reference.startsWith("refs/heads/")) - Number(!right.reference.startsWith("refs/heads/")) || branchName(left.reference).localeCompare(branchName(right.reference)));
-}
-async function readBranchTargets2(git) {
-  const output = await must2(git, [
-    "for-each-ref",
-    "--sort=refname",
-    "--format=%(refname)%00%(refname:short)%00%(objectname)",
-    "refs/heads",
-    "refs/remotes"
-  ]);
-  const targets = [];
-  for (const line of output.split(`
-`)) {
-    const [reference = "", name = "", commit = ""] = line.split("\x00");
-    if (!reference || !name || !commit)
-      continue;
-    if (reference.startsWith("refs/remotes/") && name.endsWith("/HEAD"))
-      continue;
-    targets.push({ name, reference, commit });
-  }
-  return targets;
-}
 
 // src/ui/commands/catalog.ts
 var COMMANDS = [
@@ -5866,7 +6021,7 @@ ${description}` : subject;
 }
 
 // src/ui/commands/confirm.ts
-import { v_flex as v_flex13 } from "gpui-base";
+import { h_flex as h_flex13, v_flex as v_flex13 } from "gpui-base";
 import { div as div14 } from "gpui-kit";
 
 // src/ui/shell.ts
@@ -6230,10 +6385,16 @@ class PushConfirm {
   host;
   details;
   operation;
+  repository;
+  tagError = "";
+  loadingTags = false;
+  tagsEnabled = false;
   constructor(host, operation, details) {
     this.host = host;
     this.details = details;
     this.operation = { ...operation };
+    this.repository = host.services.context();
+    this.tagsEnabled = !!operation.tags;
   }
   open() {
     this.host.services.overlay.open({
@@ -6254,8 +6415,76 @@ class PushConfirm {
       this.operation.remote = next;
   }
   submit(cx) {
+    if (this.tagsEnabled && !this.operation.tags)
+      return;
     this.host.services.overlay.close(cx);
-    this.host.run("push", { ...this.operation }, cx);
+    if (this.repository === this.host.services.context())
+      this.host.run("push", { ...this.operation, tags: this.tagsEnabled ? this.operation.tags : undefined }, cx);
+  }
+  chooseTags(cx) {
+    const { overlay } = this.host.services;
+    const git = this.host.services.git();
+    if (!git || !this.tagsEnabled || this.loadingTags)
+      return;
+    const opened = overlay.current();
+    this.loadingTags = true;
+    this.tagError = "";
+    cx.spawn(async (cx) => {
+      try {
+        const names = await readTagNames(git);
+        if (opened !== overlay.current() || !this.tagsEnabled || this.repository !== this.host.services.context())
+          return;
+        if (!names.length) {
+          this.tagError = "No local tags.";
+          return;
+        }
+        const selected = this.operation.tags?.kind === "selected" ? this.operation.tags.names : [];
+        const checked = new Set(names.filter((name) => selected.includes(name)));
+        overlay.open({
+          kind: "picker",
+          title: "Choose tags to push",
+          width: DIALOG.medium,
+          placeholder: "Type a tag name",
+          rows: names.map((name) => ({ id: name, label: name })),
+          footer: () => `${checked.size} selected · [Enter] Toggle`,
+          primary: "[Ctrl+Enter] Apply",
+          multiple: {
+            checked,
+            onApply: (names) => {
+              this.operation.tags = names.length ? { kind: "selected", names } : undefined;
+              this.open();
+            }
+          },
+          onCancel: () => this.open()
+        });
+      } catch (error) {
+        if (opened === overlay.current())
+          this.tagError = errorMessage2(error);
+      } finally {
+        this.loadingTags = false;
+        cx.notify();
+      }
+    });
+  }
+  toggleTags() {
+    this.tagsEnabled = !this.tagsEnabled;
+    this.tagError = "";
+  }
+  tagControls(look) {
+    const { t } = look;
+    const tags = this.operation.tags;
+    const selected = tags?.kind === "selected" ? tags.names.length : 0;
+    return v_flex13().min_w(0).child(div14().id("git-push-tags").h(look.row).text_color(t.hint).cursor_pointer().child(`[${this.tagsEnabled ? "x" : " "}] Tags  [T]`).on_click((_, cx) => {
+      this.toggleTags();
+      cx.notify();
+    })).when(this.tagsEnabled, (el) => el.child(h_flex13().min_w(0).pl(4 * look.cell).gap(look.cell).child(div14().id("git-push-tags-all").text_color(tags?.kind === "all" ? t.accentText : t.hint).cursor_pointer().child("All  [A]").on_click((_, cx) => {
+      this.operation.tags = { kind: "all" };
+      this.tagError = "";
+      cx.notify();
+    })).child(div14().id("git-push-choose-tags").text_color(selected ? t.accentText : t.hint).cursor_pointer().child(`Choose Tags…  [C]${selected ? ` (${selected})` : ""}`).on_click((_, cx) => {
+      this.chooseTags(cx);
+      cx.notify();
+    }))).when(this.loadingTags, (body) => body.child(div14().text_color(t.hint).child("Loading tags…"))).when(!!this.tagError, (body) => body.child(div14().whitespace_normal().text_color(t.error).child(this.tagError))));
   }
   key(event, cx) {
     if (event.keystroke === "enter")
@@ -6266,6 +6495,13 @@ class PushConfirm {
       this.cycle(1);
     else if (event.keystroke === "space")
       this.operation.force = !this.operation.force;
+    else if (event.keystroke === "t")
+      this.toggleTags();
+    else if (event.keystroke === "a" && this.tagsEnabled) {
+      this.operation.tags = { kind: "all" };
+      this.tagError = "";
+    } else if (event.keystroke === "c" && this.tagsEnabled)
+      this.chooseTags(cx);
     else
       return false;
     return true;
@@ -6273,18 +6509,23 @@ class PushConfirm {
   render(look) {
     const { t } = look;
     const fallback = this.host.context().remotes[0] === this.operation.remote ? " (default)" : "";
-    return v_flex13().min_w(0).child(div14().whitespace_normal().child(describe(this.operation, this.details))).child(div14().h(look.row)).child(div14().id("git-push-remote").h(look.row).text_color(t.hint).cursor_pointer().child(`Remote: ${this.operation.remote}${fallback}  [←/→] Change`).on_click((_, cx) => {
+    return v_flex13().min_w(0).child(div14().whitespace_normal().child(describe({ ...this.operation, tags: this.tagsEnabled ? this.operation.tags : undefined }, this.details))).child(div14().h(look.row)).child(div14().id("git-push-remote").h(look.row).text_color(t.hint).cursor_pointer().child(`Remote: ${this.operation.remote}${fallback}  [←/→] Change`).on_click((_, cx) => {
       this.cycle(1);
       cx.notify();
     })).child(div14().id("git-push-force").h(look.row).text_color(this.operation.force ? t.warning : t.hint).cursor_pointer().child(`[${this.operation.force ? "x" : " "}] Force with lease  [Space]`).on_click((_, cx) => {
       this.operation.force = !this.operation.force;
       cx.notify();
-    })).child(footerHint(look, TITLES.push)).child(dialogFooter(look, { id: "git-push-run", label: "[Enter] Run", onClick: (cx) => this.submit(cx) }, { id: "git-push-cancel", label: "[Esc] Cancel", onClick: (cx) => this.host.services.overlay.close(cx) }));
+    })).child(this.tagControls(look)).child(dialogFooter(look, {
+      id: "git-push-run",
+      label: "[Enter] Run",
+      enabled: !this.tagsEnabled || !!this.operation.tags,
+      onClick: (cx) => this.submit(cx)
+    }, { id: "git-push-cancel", label: "[Esc] Cancel", onClick: (cx) => this.host.services.overlay.close(cx) }));
   }
 }
 
 // src/ui/commands/rebase.ts
-import { h_flex as h_flex13, Textarea as Textarea2, TextareaState as TextareaState2, v_flex as v_flex14 } from "gpui-base";
+import { h_flex as h_flex14, Textarea as Textarea2, TextareaState as TextareaState2, v_flex as v_flex14 } from "gpui-base";
 import { div as div15 } from "gpui-kit";
 
 // src/git/rebase.ts
@@ -6750,7 +6991,7 @@ class RebaseEditor extends Dialog {
     const [first, last] = this.range();
     const visual = this.anchor !== null;
     const cell = (width, text, color = t.text) => div15().flex_none().w(width * look.cell).truncate().text_color(color).child(text);
-    const header = h_flex13().h(look.row).pl(2 * look.cell).text_color(t.accent).font_weight(700).child(cell(9, "Action", t.accent)).child(div15().flex_1().child("Commit")).child(cell(18, "Author", t.accent)).child(cell(8, "SHA", t.accent)).child(cell(10, "Date", t.accent));
+    const header = h_flex14().h(look.row).pl(2 * look.cell).text_color(t.accent).font_weight(700).child(cell(9, "Action", t.accent)).child(div15().flex_1().child("Commit")).child(cell(18, "Author", t.accent)).child(cell(8, "SHA", t.accent)).child(cell(10, "Date", t.accent));
     return v_flex14().flex_1().min_h(0).child(header).child(v_flex14().flex_1().min_h(0).child(this.list.render(look, {
       length: plan.entries.length,
       focused: !visual,
@@ -6759,7 +7000,7 @@ class RebaseEditor extends Dialog {
         const entry = plan.entries[index];
         if (!entry)
           return div15();
-        return h_flex13().flex_1().min_w(0).when(visual && index >= first && index <= last, (el) => el.bg(t.selection)).child(cell(9, REBASE_LABELS[entry.action], this.actionColor(look, entry.action))).child(div15().flex_1().min_w(0).truncate().child(entry.message.split(`
+        return h_flex14().flex_1().min_w(0).when(visual && index >= first && index <= last, (el) => el.bg(t.selection)).child(cell(9, REBASE_LABELS[entry.action], this.actionColor(look, entry.action))).child(div15().flex_1().min_w(0).truncate().child(entry.message.split(`
 `)[0] ?? "")).child(cell(18, entry.author)).child(cell(8, entry.sha.slice(0, 8))).child(cell(10, entry.date));
       },
       onActivate: (index) => {
@@ -6770,7 +7011,7 @@ class RebaseEditor extends Dialog {
     })));
   }
   actionKeys(look) {
-    const row = h_flex13().h(look.row);
+    const row = h_flex14().h(look.row);
     REBASE_ACTIONS.forEach((action, index) => {
       if (index)
         row.child(div15().child("  "));
@@ -6788,7 +7029,7 @@ class RebaseEditor extends Dialog {
     return div15().h(look.row).text_color(t.hint).child("v select lines · Ctrl+↑/↓ move commit · ? what the keys do");
   }
   recovery(look) {
-    const row = h_flex13().h(look.row);
+    const row = h_flex14().h(look.row);
     for (const [key, label] of [
       ["c", "[c] Continue"],
       ["s", "[s] Skip"],
@@ -6835,8 +7076,8 @@ Update dependent branches: ${task.plan.updateRefs}` : task.kind === "skip" ? "Sk
       row: ({ index }) => {
         const action = REBASE_ACTIONS[index];
         if (!action)
-          return h_flex13().child(div15().text_color(t.accent).child(index === 6 ? "Ctrl+↑  " : "Ctrl+↓  ")).child(div15().child(index === 6 ? "Move up" : "Move down"));
-        return h_flex13().child(div15().text_color(t.accent).child(`${KEYS[index]}  `)).child(div15().text_color(this.actionColor(look, action)).child(padToWidth(REBASE_LABELS[action], 8))).child(div15().child(REBASE_DESCRIPTIONS[action]));
+          return h_flex14().child(div15().text_color(t.accent).child(index === 6 ? "Ctrl+↑  " : "Ctrl+↓  ")).child(div15().child(index === 6 ? "Move up" : "Move down"));
+        return h_flex14().child(div15().text_color(t.accent).child(`${KEYS[index]}  `)).child(div15().text_color(this.actionColor(look, action)).child(padToWidth(REBASE_LABELS[action], 8))).child(div15().child(REBASE_DESCRIPTIONS[action]));
       },
       onActivate: (index) => this.choose(index)
     }))).child(div15().h(look.row).text_color(t.hint).child("Press the key itself on the list, or pick a row here · Esc closes"))).h(rows(look, 12));
@@ -7014,7 +7255,7 @@ class RemoteList extends Dialog {
 }
 
 // src/ui/commands/reset.ts
-import { h_flex as h_flex14, v_flex as v_flex16 } from "gpui-base";
+import { h_flex as h_flex15, v_flex as v_flex16 } from "gpui-base";
 import { div as div17 } from "gpui-kit";
 var EFFECT = {
   soft: "The current branch moves to the target. The index and working tree are preserved.",
@@ -7091,7 +7332,7 @@ class ResetFlow extends Dialog {
   }
   pair(look, label, ...values) {
     const { t } = look;
-    const row = h_flex14().h(look.row).child(div17().text_color(t.hint).child(label));
+    const row = h_flex15().h(look.row).child(div17().text_color(t.hint).child(label));
     values.forEach((value, index) => {
       if (index > 0)
         row.child(div17().child(" · "));
@@ -7101,7 +7342,7 @@ class ResetFlow extends Dialog {
   }
   header(look) {
     const { t } = look;
-    const header = v_flex16().flex_none().child(h_flex14().h(look.row).child(div17().text_color(t.hint).child("Current branch  ")).child(div17().text_color(t.accent).font_weight(700).child(this.request.branch)).child(div17().text_color(t.hint).child("    HEAD  ")).child(div17().text_color(t.accent).font_weight(700).child(shortCommit(this.request.head))));
+    const header = v_flex16().flex_none().child(h_flex15().h(look.row).child(div17().text_color(t.hint).child("Current branch  ")).child(div17().text_color(t.accent).font_weight(700).child(this.request.branch)).child(div17().text_color(t.hint).child("    HEAD  ")).child(div17().text_color(t.accent).font_weight(700).child(shortCommit(this.request.head))));
     const { target } = this.request;
     if (this.step === "mode")
       header.child(this.pair(look, "Target  ", shortCommit(target.commit), target.name));
@@ -7707,6 +7948,126 @@ class Commands {
       reset: (target, cx) => this.openResetFlow(target, cx)
     }).open(cx);
   }
+  editGraphTag(action, name, commit, cx) {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git)
+      return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const expected = await readTagObject(git, name, commit);
+        if (!stillOpen())
+          return;
+        if (action === "delete") {
+          overlay.open({
+            kind: "confirm",
+            title: "Delete local tag",
+            lines: [`Delete the local tag ${name}?`],
+            primary: "[Enter] Delete",
+            onConfirm: (cx) => {
+              if (current())
+                this.run("tag", { kind: "delete-tag", name, expected }, cx);
+            }
+          });
+        } else
+          this.openGraphTagRename(name, expected, current);
+      } catch (error) {
+        if (!stillOpen())
+          return;
+        if (error instanceof RefChangedError)
+          this.services.refresh("history", cx);
+        this.fail(action === "delete" ? "Delete tag" : "Rename tag", errorMessage2(error), cx);
+      }
+      cx.notify();
+    });
+  }
+  openGraphTagRename(name, expected, current) {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename local tag",
+      fields: [{ label: "Name", value: name }],
+      onSubmit: ([value], cx) => {
+        if (!current())
+          return "The repository changed.";
+        const next = value?.trim();
+        if (!next)
+          return "Enter a tag name.";
+        if (next === name)
+          return "Enter a different tag name.";
+        this.run("tag", { kind: "rename-tag", name, next, expected }, cx);
+        return null;
+      }
+    });
+  }
+  editGraphBranch(action, name, commit, cx) {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git)
+      return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const target = { reference: `refs/heads/${name}`, expected: commit, protectDefault: true };
+    const kind = action === "delete" ? "delete-branch" : "rename-branch";
+    const stillOpen = () => context === this.services.context() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const review = await reviewGraphBranchAction(git, { kind, ...target });
+        if (!stillOpen())
+          return;
+        if (action === "delete")
+          this.openGraphBranchDelete(name, target, context, review);
+        else
+          this.openGraphBranchRename(name, target, context);
+      } catch (error) {
+        if (!stillOpen())
+          return;
+        if (error instanceof RefChangedError)
+          this.services.refresh("history", cx);
+        this.fail(action === "delete" ? "Delete branch" : "Rename branch", errorMessage2(error), cx);
+      }
+      cx.notify();
+    });
+  }
+  openGraphBranchDelete(name, target, context, { needsForce, worktree }) {
+    const title = worktree ? "Remove worktree and delete branch" : "Delete branch";
+    const deleteLabel = needsForce ? "Force delete" : "Delete";
+    const lines = worktree ? [`Remove this worktree and delete ${name}?`, worktree] : [`Delete ${name}?`];
+    if (needsForce)
+      lines.push("The branch is not fully merged. Its commits may lose their branch reference.");
+    this.services.overlay.open({
+      kind: "confirm",
+      title: needsForce && !worktree ? "Force delete branch" : title,
+      lines,
+      primary: worktree ? `[Enter] Remove and ${deleteLabel.toLowerCase()}` : `[Enter] ${deleteLabel}`,
+      onConfirm: (cx) => {
+        if (context !== this.services.context())
+          return;
+        this.run("branches", { kind: "delete-branch", ...target, force: needsForce, removeWorktree: worktree }, cx);
+      }
+    });
+  }
+  openGraphBranchRename(name, target, context) {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename branch",
+      fields: [{ label: "Name", value: name }],
+      onSubmit: ([value], cx) => {
+        if (context !== this.services.context())
+          return "The repository changed.";
+        const next = value?.trim();
+        if (!next)
+          return "Enter a branch name.";
+        if (next === name)
+          return "Enter a different branch name.";
+        this.run("branches", { kind: "rename-branch", ...target, name: next }, cx);
+        return null;
+      }
+    });
+  }
   confirm(command, operation, cx) {
     openConfirm(this, command, operation, cx);
   }
@@ -7843,7 +8204,7 @@ Resolve conflicts, then use: ${recovery}` : ""}`;
 }
 
 // src/ui/explorer.ts
-import { Button as Button4, h_flex as h_flex15, InputState as InputState3, v_flex as v_flex17 } from "gpui-base";
+import { Button as Button4, h_flex as h_flex16, InputState as InputState3, v_flex as v_flex17 } from "gpui-base";
 import { div as div19 } from "gpui-kit";
 
 // src/ui/explorer/image.ts
@@ -8807,7 +9168,7 @@ class FilesTab {
     const { t } = look;
     const indent = "  ".repeat(row.depth);
     const marker = row.directory ? div19().text_color(t.hint).child(`${indent}${row.expanded ? GLYPH.expanded : GLYPH.collapsed} `) : status ? div19().text_color(statusColor(t, status)).font_weight(700).child(`${indent}${status[0]} `) : div19().child(`${indent}  `);
-    return h_flex15().flex_none().ml(-cols(look, this.horizontal)).child(marker).child(div19().text_color(status ? statusColor(t, status) : t.text).child(row.label));
+    return h_flex16().flex_none().ml(-cols(look, this.horizontal)).child(marker).child(div19().text_color(status ? statusColor(t, status) : t.text).child(row.label));
   }
   maxHorizontal() {
     const width = this.applied() ? Math.max(0, ...this.filter.results.map((result) => displayWidth(resultText(result)))) : Math.max(0, ...this.rows.map((row) => row.depth * 2 + 2 + displayWidth(row.label)));
@@ -8828,7 +9189,7 @@ class FilesTab {
     cx.notify();
   }
   treeFrame(look, id, title, body) {
-    const heading = h_flex15().flex_1().min_w(0).gap(6).text_size(Math.max(10, look.size - 2)).child(div19().flex_1().min_w(0).truncate().font_weight(600).child(title.toUpperCase())).child(Button4.new(`${id}-exclude-ignored`).accessibility_label(`Exclude .gitignore files (${this.excludeIgnored ? "on" : "off"})`).flex_none().px(3).text_color(this.excludeIgnored ? look.t.accentText : look.t.secondary).hover((style) => style.bg(look.t.hover)).child(`${this.excludeIgnored ? "[✓]" : "[ ]"} Exclude .gitignore`).on_click((_, cx) => {
+    const heading = h_flex16().flex_1().min_w(0).gap(6).text_size(Math.max(10, look.size - 2)).child(div19().flex_1().min_w(0).truncate().font_weight(600).child(title.toUpperCase())).child(Button4.new(`${id}-exclude-ignored`).accessibility_label(`Exclude .gitignore files (${this.excludeIgnored ? "on" : "off"})`).flex_none().px(3).text_color(this.excludeIgnored ? look.t.accentText : look.t.secondary).hover((style) => style.bg(look.t.hover)).child(`${this.excludeIgnored ? "[✓]" : "[ ]"} Exclude .gitignore`).on_click((_, cx) => {
       cx.stop_propagation();
       this.toggleIgnored(cx);
     }));
@@ -8890,12 +9251,12 @@ class FilesTab {
   }
   resultRow(look, row, offset) {
     const { t } = look;
-    const element = h_flex15().id(`git-files-match-${offset}`).flex_none().h(look.row).min_w(0).whitespace_nowrap().overflow_hidden();
+    const element = h_flex16().id(`git-files-match-${offset}`).flex_none().h(look.row).min_w(0).whitespace_nowrap().overflow_hidden();
     if (row.kind === "group")
       return element.px(4).child(sectionLabel(look, countedTitle(row.label, row.count), { rule: true }));
     const result = this.filter.results[row.index];
     const selected = row.index === this.filter.cursor;
-    return element.border_l(2).border_color(selected ? t.accent : "#00000000").when(selected, (el) => el.bg(t.accentSoft).font_weight(600)).hover((style) => style.bg(selected ? t.accentSoft : t.hover)).child(div19().flex_none().w(cols(look, 2)).text_color(selected ? t.accentText : t.hint).child(selected ? GLYPH.marker : "")).child(h_flex15().ml(-cols(look, this.horizontal)).child(div19().text_color(t.text).child(`  ${result?.path ?? ""}`)).when(result?.line != null, (el) => el.child(div19().text_color(t.hint).child(`:${result?.line}`)))).on_click((_, cx) => {
+    return element.border_l(2).border_color(selected ? t.accent : "#00000000").when(selected, (el) => el.bg(t.accentSoft).font_weight(600)).hover((style) => style.bg(selected ? t.accentSoft : t.hover)).child(div19().flex_none().w(cols(look, 2)).text_color(selected ? t.accentText : t.hint).child(selected ? GLYPH.marker : "")).child(h_flex16().ml(-cols(look, this.horizontal)).child(div19().text_color(t.text).child(`  ${result?.path ?? ""}`)).when(result?.line != null, (el) => el.child(div19().text_color(t.hint).child(`:${result?.line}`)))).on_click((_, cx) => {
       cx.stop_propagation();
       this.setPane("explorer");
       this.filter.cursor = row.index;
@@ -8916,7 +9277,7 @@ class FilesTab {
       visible.child(this.resultRow(look, row, offset + index));
     });
     const bar = scrollbar(look, { axis: "vertical", total: all.length, visible: filter.height, offset });
-    return h_flex15().id("git-files-matches").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
+    return h_flex16().id("git-files-matches").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
       const height = Math.max(1, Math.floor(size.height / look.screenRow));
       if (height === filter.height)
         return;
@@ -8987,7 +9348,7 @@ class FilesTab {
     this.syncBlame(cx);
     const left = v_flex17().flex_1().min_h(0).min_w(0).gap(6).child(v_flex17().flex_1().min_h(0).child(this.applied() ? this.resultsBox(look) : this.treeBox(look))).child(v_flex17().flex_1().min_h(0).child(this.workspaces.render(look).flex_1()));
     const preview = v_flex17().min_h(0).min_w(0).child(this.previewBox(look));
-    const panes = size.wide ? h_flex15().flex_1().min_h(0).gap(6).items_stretch().child(left.flex_none().w(`${35}%`)).child(preview.flex_1().h_full()) : v_flex17().flex_1().min_h(0).gap(6).child(left.h(`${50}%`).flex_none()).child(preview.flex_1());
+    const panes = size.wide ? h_flex16().flex_1().min_h(0).gap(6).items_stretch().child(left.flex_none().w(`${35}%`)).child(preview.flex_1().h_full()) : v_flex17().flex_1().min_h(0).gap(6).child(left.h(`${50}%`).flex_none()).child(preview.flex_1());
     return v_flex17().size_full().min_h(0).min_w(0).gap(6).child(div19().flex_none().on_key_down((event, cx) => this.filterInputKey(event, cx)).on_mouse_down("left", (_, cx) => {
       this.openFilter();
       cx.notify();
@@ -8999,7 +9360,7 @@ function resultText(result) {
 }
 
 // src/ui/graph.ts
-import { h_flex as h_flex19, InputState as InputState4, v_flex as v_flex20 } from "gpui-base";
+import { h_flex as h_flex20, InputState as InputState4, v_flex as v_flex21 } from "gpui-base";
 import {
   div as div23
 } from "gpui-kit";
@@ -9053,7 +9414,7 @@ async function prepareHistory(git) {
 }
 
 // src/ui/graph/inspect.ts
-import { h_flex as h_flex16, v_flex as v_flex18 } from "gpui-base";
+import { h_flex as h_flex17, v_flex as v_flex18 } from "gpui-base";
 import { div as div20 } from "gpui-kit";
 var DETAILS_CACHE_CAP = 64;
 var PREVIEW_CACHE_CAP = 8;
@@ -9431,7 +9792,7 @@ class Inspect {
   }
   title(look) {
     if (this.pending)
-      return h_flex16().child(spinner(look)).child(" Commit details");
+      return h_flex17().child(spinner(look)).child(" Commit details");
     if (this.working)
       return "Uncommitted";
     if (this.error)
@@ -9467,7 +9828,7 @@ class Inspect {
     const body = v_flex18().flex_1().min_h(0).min_w(0).overflow_hidden();
     for (const [offset, line] of lines.slice(this.scroll, this.scroll + Math.max(1, this.height)).entries())
       body.child(this.detailRow(look, line, this.scroll + offset, onFocus));
-    return box(look, { id: "git-commit-details", title: this.title(look), focused: this.focus === "details" }, h_flex16().id("git-commit-details-body").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
+    return box(look, { id: "git-commit-details", title: this.title(look), focused: this.focus === "details" }, h_flex17().id("git-commit-details-body").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
       const height = Math.max(1, Math.floor(size.height / look.screenRow));
       if (height === this.height)
         return;
@@ -9476,7 +9837,7 @@ class Inspect {
     }).on_scroll_wheel((event, cx) => this.wheelDetails(event, look, cx)).child(body));
   }
   detailRow(look, line, index, onFocus) {
-    const row = h_flex16().id(`git-commit-detail-${index}`).flex_none().h(look.row).min_w(0).overflow_hidden().whitespace_nowrap().children(spanElements(look, line.spans)).when(line.path !== undefined, (el) => el.child(div20().min_w(0).truncate().child(line.path ?? "")));
+    const row = h_flex17().id(`git-commit-detail-${index}`).flex_none().h(look.row).min_w(0).overflow_hidden().whitespace_nowrap().children(spanElements(look, line.spans)).when(line.path !== undefined, (el) => el.child(div20().min_w(0).truncate().child(line.path ?? "")));
     const change = line.change;
     if (change === undefined)
       return row;
@@ -9496,7 +9857,7 @@ class Inspect {
     const language = this.preview ? this.diff.language() : "";
     const label = language ? `Preview · ${shown} · ${language}` : `Preview · ${shown}`;
     if (this.previewPending)
-      return h_flex16().child(spinner(look)).child(` ${truncateToWidth(label, Math.max(0, titleWidth - 2))}`);
+      return h_flex17().child(spinner(look)).child(` ${truncateToWidth(label, Math.max(0, titleWidth - 2))}`);
     return truncateToWidth(label, titleWidth);
   }
   previewBody(look, width, height) {
@@ -9507,11 +9868,11 @@ class Inspect {
     const binary = this.preview?.binary;
     if (binary)
       return div20().flex_1().text_color(t.muted).child("Binary file — no text diff");
-    return (vertical ? v_flex18() : h_flex16()).flex_1().min_h(0).min_w(0).items_stretch().child(pane("git-commit-preview-before", "Before", panes.before)).child(pane("git-commit-preview-after", "After", panes.after));
+    return (vertical ? v_flex18() : h_flex17()).flex_1().min_h(0).min_w(0).items_stretch().child(pane("git-commit-preview-before", "Before", panes.before)).child(pane("git-commit-preview-after", "After", panes.after));
   }
   renderPreview(look, size, onFocus) {
     const { t } = look;
-    const close = h_flex16().id("git-commit-preview-close").absolute().top(4).right(8).h(look.row).px(6).items_center().rounded(2).text_color(t.hint).hover((style) => style.bg(t.accentSoft).text_color(t.text)).child("×").on_click((_, cx) => {
+    const close = h_flex17().id("git-commit-preview-close").absolute().top(4).right(8).h(look.row).px(6).items_center().rounded(2).text_color(t.hint).hover((style) => style.bg(t.accentSoft).text_color(t.text)).child("×").on_click((_, cx) => {
       cx.stop_propagation();
       this.closePreview();
       cx.notify();
@@ -9525,7 +9886,7 @@ class Inspect {
 }
 
 // src/ui/graph/lanes.ts
-import { h_flex as h_flex17, v_flex as v_flex19 } from "gpui-base";
+import { h_flex as h_flex18, v_flex as v_flex19 } from "gpui-base";
 import { div as div21, PathBuilder as PathBuilder2 } from "gpui-kit";
 
 // src/ui/graph/layout.ts
@@ -9671,7 +10032,7 @@ function glyphCells(row, width) {
   return [nodeLine, linkLine];
 }
 function glyphLine(look, cells, view, marks) {
-  const line = h_flex17().h(look.row).flex_none().overflow_hidden();
+  const line = h_flex18().h(look.row).flex_none().overflow_hidden();
   const visible = cells.slice(view.scroll, view.scroll + view.width);
   visible.forEach((cell, index) => {
     const mark = index === 0 ? marks[0] : index === visible.length - 1 ? marks[1] : "";
@@ -9740,7 +10101,7 @@ function curveLanes(look, row, view) {
 }
 
 // src/ui/graph/rows.ts
-import { h_flex as h_flex18 } from "gpui-base";
+import { Button as Button5, h_flex as h_flex19, v_flex as v_flex20 } from "gpui-base";
 import { div as div22 } from "gpui-kit";
 var TIME_MIN_WIDTH = 56;
 var TIME_WIDTH = 14;
@@ -9760,31 +10121,36 @@ function badgeStyle(kind, t) {
   };
   return styles[kind];
 }
+function badgeSpan(reference, t, name = reference.name) {
+  const { icon, symbol, bg, border, color } = badgeStyle(reference.kind, t);
+  return icon ? { text: ` ${name} `, icon, bg, border, color } : { text: ` ${symbol} ${name} `, bg, border, color };
+}
+var BADGE_GAP = { text: " " };
 function badgeSpans(references, width, t) {
-  const spans = [];
-  let remaining = width - 1;
+  const visible = [];
+  let remaining = width;
   for (const reference of references) {
-    const separator = spans.length ? 1 : 0;
-    const available = remaining - separator;
-    const { icon, symbol, bg, border, color } = badgeStyle(reference.kind, t);
-    const fixed = (icon ? ICON_CELLS : 1) + 3;
-    if (available <= fixed)
+    const badge = badgeSpan(reference, t);
+    const cost = spansWidth([badge, BADGE_GAP]);
+    if (cost > remaining) {
+      const nameWidth = remaining - spansWidth([badgeSpan(reference, t, ""), BADGE_GAP]);
+      if (nameWidth > 1)
+        visible.push(badgeSpan(reference, t, truncateToWidth(reference.name, nameWidth)), BADGE_GAP);
       break;
-    const name = truncateToWidth(reference.name, available - fixed);
-    const badgeWidth = fixed + displayWidth(name);
-    if (separator) {
-      spans.push({ text: " " });
-      remaining -= 1;
     }
-    if (icon)
-      spans.push({ text: ` ${name} `, icon, bg, border, color });
-    else
-      spans.push({ text: ` ${symbol} ${name} `, bg, border, color });
-    remaining -= badgeWidth;
+    visible.push(badge, BADGE_GAP);
+    remaining -= cost;
   }
-  if (spans.length)
-    spans.push({ text: " " });
-  return spans;
+  return visible;
+}
+function commitRefList(look, references, edit) {
+  return v_flex20().id("git-graph-ref-list").min_w(0).min_h(0).flex_1().gap(4).overflow_y_scroll().whitespace_nowrap().children(references.map((reference, index) => {
+    const available = reference.kind === "local" || reference.kind === "tag" ? ["rename", "delete"] : [];
+    return h_flex19().flex_none().min_w(0).gap(6).items_center().child(h_flex19().id(`git-graph-ref-name-${index}`).flex_1().min_w(0).overflow_x_scroll().children(spanElements(look, [badgeSpan(reference, look.t)]))).children(available.map((action) => Button5.new(`git-graph-ref-${action}-${index}`).flex_none().px(6).text_color(action === "delete" ? look.t.error : look.t.accentText).hover((style) => style.bg(look.t.hover)).child(action === "rename" ? "Rename" : "Delete").on_click((_, cx) => {
+      cx.stop_propagation();
+      edit(action, reference, cx);
+    })));
+  }));
 }
 function subjectSpans(prose, t) {
   const spans = [];
@@ -9800,25 +10166,35 @@ function subjectSpans(prose, t) {
     spans.push({ text: prose.slice(cursor) });
   return spans;
 }
-function titleSpans(look, commit, subjectWidth) {
-  const { t } = look;
-  if (!commit.sha)
-    return [{ text: truncateToWidth("Uncommitted changes", subjectWidth), color: t.hint, bold: true }];
-  const badges = badgeSpans(commit.refs, Math.min(Math.max(0, subjectWidth - MIN_SUBJECT_WIDTH), Math.floor(subjectWidth / 2)), t);
-  return [
-    ...badges,
-    ...subjectSpans(truncateToWidth(commit.subject, Math.max(0, subjectWidth - spansWidth(badges))), t)
-  ];
+function line(look, left, right, bold, refMenu) {
+  const elements = spanElements(look, left);
+  if (refMenu) {
+    elements[refMenu.index]?.id("git-graph-ref-menu").accessibility_label("Open commit refs").cursor_pointer().hover((style) => style.bg(look.t.hover)).on_click((_, cx) => {
+      cx.stop_propagation();
+      refMenu.open(cx);
+    });
+  }
+  return h_flex19().h(look.row).min_w(0).flex_1().overflow_hidden().whitespace_nowrap().when(bold, (el) => el.font_weight(700)).child(h_flex19().flex_1().min_w(0).overflow_hidden().children(elements)).when(!!right, (el) => el.children(spanElements(look, right ? [right] : [])).child(div22().flex_none().w(look.cell)));
 }
-function line(look, left, right, bold) {
-  return h_flex18().h(look.row).min_w(0).flex_1().overflow_hidden().whitespace_nowrap().when(bold, (el) => el.font_weight(700)).child(h_flex18().flex_1().min_w(0).overflow_hidden().children(spanElements(look, left))).when(!!right, (el) => el.children(spanElements(look, right ? [right] : [])).child(div22().flex_none().w(look.cell)));
-}
-function commitTitle(look, commit, text) {
+function commitTitle(look, commit, text, openRefs) {
   const textWidth = Math.max(0, text.width - text.gutter);
   const time = commit.sha && text.width >= TIME_MIN_WIDTH ? truncateToWidth(authorRelative(commit, text.nowSeconds), TIME_WIDTH) : "";
   const timeWidth = time ? displayWidth(time) + 2 : 0;
-  const spans = titleSpans(look, commit, Math.max(0, textWidth - timeWidth));
-  return line(look, spans, time ? { text: time, color: look.t.hint } : null, text.bold);
+  const subjectWidth = Math.max(0, textWidth - timeWidth);
+  if (!commit.sha)
+    return line(look, [{ text: truncateToWidth("Uncommitted changes", subjectWidth), color: look.t.hint, bold: true }], null, text.bold);
+  const menu = {
+    text: "[...]",
+    bg: look.t.badgeOther,
+    border: look.t.badgeOtherBorder,
+    color: look.t.accentText
+  };
+  const hasRefs = commit.refs.length > 0;
+  const menuWidth = hasRefs ? spansWidth([menu, BADGE_GAP]) : 0;
+  const badgeBudget = Math.min(subjectWidth - MIN_SUBJECT_WIDTH, Math.floor(subjectWidth / 2));
+  const badges = badgeSpans(commit.refs, Math.max(0, badgeBudget - menuWidth), look.t);
+  const prefix = hasRefs ? [...badges, menu, BADGE_GAP] : badges;
+  return line(look, [...prefix, ...subjectSpans(truncateToWidth(commit.subject, subjectWidth - spansWidth(prefix)), look.t)], time ? { text: time, color: look.t.hint } : null, text.bold, hasRefs ? { index: badges.length, open: openRefs } : undefined);
 }
 function commitDetail(look, commit, text) {
   const textWidth = Math.max(0, text.width - text.gutter);
@@ -10482,11 +10858,11 @@ class GraphTab {
   }
   commitsTitle(look) {
     if (this.pending) {
-      return h_flex19().child(spinner(look)).child(` ${this.progress()}`);
+      return h_flex20().child(spinner(look)).child(` ${this.progress()}`);
     }
     const anchor = this.state.anchor;
     if (anchor)
-      return h_flex19().child(`Commits from ${shortCommit(anchor)} · `).child(div23().id("git-graph-back").text_color(look.t.accent).font_weight(700).child("[Esc] Back to HEAD").on_click((_, cx) => {
+      return h_flex20().child(`Commits from ${shortCommit(anchor)} · `).child(div23().id("git-graph-back").text_color(look.t.accent).font_weight(700).child("[Esc] Back to HEAD").on_click((_, cx) => {
         cx.stop_propagation();
         this.leaveAnchor(cx);
         cx.notify();
@@ -10503,7 +10879,7 @@ class GraphTab {
     const text = this.historyError ? "Refresh to retry" : this.state.hasMore ? "[PgDn] Load more" : "";
     if (!text)
       return null;
-    return h_flex19().id("git-graph-load-more").absolute().bottom(4).right(12).h(look.row + 2).px(8).items_center().bg(t.hover).border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(this.historyError ? t.error : t.accentText).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).whitespace_nowrap().child(text).on_click((_, cx) => {
+    return h_flex20().id("git-graph-load-more").absolute().bottom(4).right(12).h(look.row + 2).px(8).items_center().bg(t.hover).border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(this.historyError ? t.error : t.accentText).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).whitespace_nowrap().child(text).on_click((_, cx) => {
       cx.stop_propagation();
       if (this.historyError)
         return;
@@ -10534,7 +10910,7 @@ class GraphTab {
       selected,
       background: selected ? t.panelFocus : t.panel
     };
-    const element = h_flex19().id(`git-commit-row-${row}`).flex_none().h(rows(look, ROW_HEIGHT)).min_w(0).overflow_hidden().border_l(2).border_color(selected ? t.accent : "#00000000").when(selected, (el) => el.bg(t.accentSoft)).when(!selected, (el) => el.hover((style) => style.bg(t.hover))).on_click((_, cx) => {
+    const element = h_flex20().id(`git-commit-row-${row}`).flex_none().h(rows(look, ROW_HEIGHT)).min_w(0).overflow_hidden().border_l(2).border_color(selected ? t.accent : "#00000000").when(selected, (el) => el.bg(t.accentSoft)).when(!selected, (el) => el.hover((style) => style.bg(t.hover))).on_click((_, cx) => {
       cx.stop_propagation();
       this.clickRow(row, cx);
     }).on_mouse_down("right", (_, cx) => {
@@ -10545,7 +10921,29 @@ class GraphTab {
     }).child(this.lanes(look, this.state.layout[row], view)).child(div23().flex_none().w(look.cell));
     if (!commit)
       return element;
-    return element.child(v_flex20().flex_1().min_w(0).child(commitTitle(look, commit, text)).child(commitDetail(look, commit, text)));
+    return element.child(v_flex21().flex_1().min_w(0).child(commitTitle(look, commit, text, (cx) => this.openCommitRefs(commit, cx))).child(commitDetail(look, commit, text)));
+  }
+  openCommitRefs(commit, cx) {
+    const { overlay } = this.services;
+    const context = this.services.context();
+    overlay.open({
+      kind: "custom",
+      title: "Commit refs",
+      width: DIALOG.wide,
+      height: Math.min(commit.refs.length * 2 + 2, 16),
+      dismissOnClick: true,
+      placement: "commit-list",
+      render: (look) => commitRefList(look, commit.refs, (action, ref, cx) => {
+        if (context !== this.services.context())
+          return;
+        const commands = this.services.commands();
+        if (ref.kind === "tag")
+          commands.editGraphTag(action, ref.name, commit.sha, cx);
+        else
+          commands.editGraphBranch(action, ref.name, commit.sha, cx);
+      })
+    });
+    cx.notify();
   }
   clickRow(row, cx) {
     this.inspect.focus = null;
@@ -10567,7 +10965,7 @@ class GraphTab {
     this.measureLayout();
     const length = this.displayLen();
     const end = Math.min(length, this.state.scroll + Math.max(1, Math.ceil(this.height / ROW_HEIGHT)));
-    const list = v_flex20().flex_1().min_w(0).min_h(0).overflow_hidden();
+    const list = v_flex21().flex_1().min_w(0).min_h(0).overflow_hidden();
     for (let row = this.state.scroll;row < end; row++)
       list.child(this.commitRow(look, row, row === this.state.scroll));
     const bar = scrollbar(look, {
@@ -10576,7 +10974,7 @@ class GraphTab {
       visible: this.pageRows(),
       offset: this.state.scroll
     });
-    return h_flex19().id("git-commits").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
+    return h_flex20().id("git-commits").flex_1().min_h(0).min_w(0).items_stretch().on_size_change((size, cx) => {
       const height = Math.max(0, Math.floor(size.height / look.screenRow));
       const width = Math.max(0, Math.floor(size.width / look.screenCell));
       if (height === this.height && width === this.width)
@@ -10598,23 +10996,29 @@ class GraphTab {
     const height = size.rows;
     if (size.cols < WIDE_LOWER) {
       const pane = preview ? this.inspect.renderPreview(look, size, onFocus) : this.inspect.renderDetails(look, onFocus);
-      return h_flex19().h(rows(look, height)).flex_none().items_stretch().child(pane.flex_1());
+      return h_flex20().h(rows(look, height)).flex_none().items_stretch().child(pane.flex_1());
     }
     const [first, second, third] = paneWidths(size.cols);
-    const row = h_flex19().h(rows(look, height)).flex_none().gap(6).child(this.workspaces.render(look).w(cols(look, first)).flex_none().h_full());
+    const row = h_flex20().h(rows(look, height)).flex_none().gap(6).child(this.workspaces.render(look).w(cols(look, first)).flex_none().h_full());
     if (!preview)
       return row.child(this.inspect.renderDetails(look, onFocus).flex_1().h_full());
     return row.child(this.inspect.renderDetails(look, onFocus).w(cols(look, second)).flex_none().h_full()).child(this.inspect.renderPreview(look, { cols: third, rows: height }, onFocus).flex_1().h_full());
   }
+  commitListRegion(look, size) {
+    return { top: look.row + 8 + 6, height: rows(look, this.commitListRows(size)) };
+  }
+  commitListRows(size) {
+    return Math.round(Math.max(0, size.rows - 2) * 58 / 100);
+  }
   render(look, size) {
     const available = Math.max(0, size.rows - 2);
-    const listRows = Math.round(available * 58 / 100);
-    return v_flex20().id("git-graph").size_full().min_h(0).min_w(0).gap(6).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx)).child(filterBar(look, { id: "git-graph-filter", input: this.filter, active: this.filtering })).child(this.commitsBox(look).h(rows(look, listRows)).flex_none()).child(this.lower(look, { cols: size.cols, rows: available - listRows }).flex_1());
+    const listRows = this.commitListRows(size);
+    return v_flex21().id("git-graph").size_full().min_h(0).min_w(0).gap(6).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx)).child(filterBar(look, { id: "git-graph-filter", input: this.filter, active: this.filtering })).child(this.commitsBox(look).h(rows(look, listRows)).flex_none()).child(this.lower(look, { cols: size.cols, rows: available - listRows }).flex_1());
   }
 }
 
 // src/ui/overlay.ts
-import { h_flex as h_flex20, InputState as InputState5, v_flex as v_flex21 } from "gpui-base";
+import { h_flex as h_flex21, InputState as InputState5, v_flex as v_flex22 } from "gpui-base";
 import { div as div24 } from "gpui-kit";
 var PICKER_ROWS = 20;
 function toneColor(look, tone) {
@@ -10644,7 +11048,7 @@ function lines2(look, content) {
     else
       split.push(line);
   }
-  return v_flex21().min_w(0).children(split.map((line) => lineElement(look, line)));
+  return v_flex22().min_w(0).children(split.map((line) => lineElement(look, line)));
 }
 
 class Overlay {
@@ -10730,8 +11134,14 @@ class Overlay {
     const row = this.pickerRows(spec)[this.list.selected];
     if (!row)
       return;
+    if (spec.multiple) {
+      const { checked } = spec.multiple;
+      if (!checked.delete(row.id))
+        checked.add(row.id);
+      return;
+    }
     this.close(cx);
-    spec.onChoose(row, cx);
+    spec.onChoose?.(row, cx);
   }
   confirm(spec, cx) {
     if (spec.enabled && !spec.enabled())
@@ -10748,7 +11158,10 @@ class Overlay {
   }
   primary(cx) {
     const spec = this.spec;
-    if (spec?.kind === "picker")
+    if (spec?.kind === "picker" && spec.multiple) {
+      this.close(cx);
+      spec.multiple.onApply([...spec.multiple.checked], cx);
+    } else if (spec?.kind === "picker")
       this.choose(spec, cx);
     else if (spec?.kind === "confirm")
       this.confirm(spec, cx);
@@ -10764,6 +11177,8 @@ class Overlay {
       handled = true;
     else if (event.keystroke === "escape")
       this.cancel(cx);
+    else if (event.keystroke === "enter" && spec.kind === "picker" && spec.multiple && !event.modifiers.control)
+      this.choose(spec, cx);
     else if (event.keystroke === "enter" && spec.kind !== "custom")
       this.primary(cx);
     else if (spec.kind === "picker") {
@@ -10789,7 +11204,7 @@ class Overlay {
     if (!input)
       return null;
     const { t } = look;
-    return h_flex20().id("git-dialog-search").flex_none().h(look.row + 8).px(8).gap(6).items_center().bg(t.background).border(1).border_color(t.accent).rounded(2).child(div24().flex_none().text_color(t.accentText).font_weight(600).child("/")).child(textInput(look, input));
+    return h_flex21().id("git-dialog-search").flex_none().h(look.row + 8).px(8).gap(6).items_center().bg(t.background).border(1).border_color(t.accent).rounded(2).child(div24().flex_none().text_color(t.accentText).font_weight(600).child("/")).child(textInput(look, input));
   }
   picker(look, spec) {
     const { t } = look;
@@ -10798,13 +11213,13 @@ class Overlay {
     const columns = spec.columns;
     const query = this.query();
     const footer = typeof spec.footer === "function" ? spec.footer(query, all.length) : spec.footer ?? "";
-    const body = v_flex21().min_w(0).gap(6);
+    const body = v_flex22().min_w(0).gap(6);
     const search = this.searchBox(look);
     if (search)
       body.child(search);
     if (columns)
-      body.child(h_flex20().flex_none().h(look.row + 4).pl(2).items_center().bg(t.background).border_b(1).border_color(t.rule).text_size(Math.max(10, look.size - 2)).text_color(t.hint).font_weight(600).whitespace_nowrap().child(`  ${padToWidth(columns.label.toUpperCase(), columns.width)}${columns.status.toUpperCase()}`));
-    body.child(v_flex21().h(rows(look, visible)).flex_none().child(this.list.render(look, {
+      body.child(h_flex21().flex_none().h(look.row + 4).pl(2).items_center().bg(t.background).border_b(1).border_color(t.rule).text_size(Math.max(10, look.size - 2)).text_color(t.hint).font_weight(600).whitespace_nowrap().child(`  ${padToWidth(columns.label.toUpperCase(), columns.width)}${columns.status.toUpperCase()}`));
+    body.child(v_flex22().h(rows(look, visible)).flex_none().child(this.list.render(look, {
       length: all.length,
       focused: true,
       row: ({ index }) => {
@@ -10812,22 +11227,22 @@ class Overlay {
         if (!row)
           return div24();
         const width = columns?.width ?? 0;
-        return h_flex20().flex_1().min_w(0).child(div24().flex_none().when(width > 0, (el) => el.w(cols(look, width))).when(width === 0, (el) => el.flex_1()).truncate().text_color(row.disabled ? t.muted : t.text).child(row.label)).when(!!row.status, (el) => el.child(div24().flex_none().text_color(row.disabled ? t.warning : t.secondary).child(row.status ?? "")));
+        return h_flex21().flex_1().min_w(0).when(!!spec.multiple, (el) => el.child(div24().flex_none().w(cols(look, 4)).child(spec.multiple?.checked.has(row.id) ? "[x]" : "[ ]"))).child(div24().flex_none().when(width > 0, (el) => el.w(cols(look, width))).when(width === 0, (el) => el.flex_1()).truncate().text_color(row.disabled ? t.muted : t.text).child(row.label)).when(!!row.status, (el) => el.child(div24().flex_none().text_color(row.disabled ? t.warning : t.secondary).child(row.status ?? "")));
       },
       onActivate: (_, cx) => this.choose(spec, cx)
     })));
     return body.child(this.hint(look, footer)).child(this.footer(look, spec.primary ?? "[Enter] Run", spec.secondary ?? "[Esc] Cancel"));
   }
   confirmBody(look, spec) {
-    return v_flex21().min_w(0).gap(6).child(lines2(look, spec.lines)).child(this.hint(look, spec.hint ?? "")).child(this.footer(look, spec.primary ?? "[Enter] Run", spec.secondary ?? "[Esc] Cancel"));
+    return v_flex22().min_w(0).gap(6).child(lines2(look, spec.lines)).child(this.hint(look, spec.hint ?? "")).child(this.footer(look, spec.primary ?? "[Enter] Run", spec.secondary ?? "[Esc] Cancel"));
   }
   form(look, spec) {
     const { t } = look;
-    const body = v_flex21().min_w(0).gap(6).child(lines2(look, spec.lines ?? []));
+    const body = v_flex22().min_w(0).gap(6).child(lines2(look, spec.lines ?? []));
     for (const [index, field] of spec.fields.entries()) {
       const input = this.inputs[index];
       if (input)
-        body.child(v_flex21().id(`git-dialog-field-${index}`).flex_none().gap(4).child(div24().text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.secondary).child(field.label.toUpperCase())).child(h_flex20().h(look.row + 8).px(8).items_center().bg(t.background).border(1).border_color(t.lineStrong).rounded(2).child(textInput(look, input))));
+        body.child(v_flex22().id(`git-dialog-field-${index}`).flex_none().gap(4).child(div24().text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.secondary).child(field.label.toUpperCase())).child(h_flex21().h(look.row + 8).px(8).items_center().bg(t.background).border(1).border_color(t.lineStrong).rounded(2).child(textInput(look, input))));
     }
     return body.child(this.hint(look, spec.hint ?? "")).child(this.footer(look, spec.primary ?? "[Enter] Save", spec.secondary ?? "[Esc] Cancel"));
   }
@@ -10838,21 +11253,33 @@ class Overlay {
       return this.confirmBody(look, spec);
     if (spec.kind === "form")
       return this.form(look, spec);
-    return v_flex21().min_w(0).min_h(0).flex_1().when(spec.height !== undefined, (el) => el.h(rows(look, spec.height ?? 0))).child(spec.render(look));
+    return v_flex22().min_w(0).min_h(0).flex_1().when(spec.height !== undefined, (el) => el.h(rows(look, spec.height ?? 0))).child(spec.render(look));
   }
-  render(look) {
+  render(look, commitList) {
     const spec = this.spec;
     if (!spec)
       return null;
     const title = typeof spec.title === "string" ? spec.title : div24().text_size(Math.max(10, look.size - 2)).text_color(toneColor(look, spec.title.tone)).font_weight(600).child(spec.title.text.toUpperCase());
     const width = spec.width ?? (spec.kind === "picker" ? DIALOG.wide : DIALOG.medium);
-    const frame = dialogFrame(look, { id: "git-dialog", title, width }, this.body(look, spec)).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx));
-    return v_flex21().id("git-dialog-layer").absolute().inset_0().p(16).bg(look.t.scrim).items_center().justify_center().on_mouse_down("left", (_, cx) => cx.stop_propagation()).child(frame);
+    const dismiss = spec.kind === "custom" && spec.dismissOnClick ? (cx) => {
+      this.cancel(cx);
+      cx.notify();
+    } : undefined;
+    const frame = dialogFrame(look, { id: "git-dialog", title, width }, this.body(look, spec)).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx)).when(!!dismiss, (el) => el.on_click((_, cx) => {
+      cx.stop_propagation();
+      dismiss?.(cx);
+    }));
+    const region = spec.kind === "custom" && spec.placement === "commit-list" ? commitList : undefined;
+    const content = region ? v_flex22().absolute().top(region.top).left(0).right(0).h(region.height).px(16).items_center().justify_center().child(frame) : frame;
+    return v_flex22().id("git-dialog-layer").absolute().inset_0().p(16).bg(look.t.scrim).items_center().justify_center().on_mouse_down("left", (_, cx) => {
+      cx.stop_propagation();
+      dismiss?.(cx);
+    }).child(content);
   }
 }
 
 // src/ui/settings.ts
-import { h_flex as h_flex21, v_flex as v_flex22 } from "gpui-base";
+import { h_flex as h_flex22, v_flex as v_flex23 } from "gpui-base";
 import { div as div25 } from "gpui-kit";
 function intervalSeconds(text) {
   const seconds = Number(text);
@@ -10869,15 +11296,15 @@ function themeOption(mode) {
 }
 function switchControl(look, on) {
   const { t } = look;
-  return h_flex21().flex_none().items_center().gap(8).child(div25().relative().flex_none().w(36).h(18).rounded_full().bg(on ? t.accent : t.background).border(1).border_color(on ? t.accent : t.lineStrong).child(div25().absolute().top(2).left(on ? 20 : 2).w(12).h(12).rounded_full().bg(on ? t.textInverse : t.secondary))).child(div25().flex_none().w(28).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(on ? t.accentText : t.hint).child(on ? "ON" : "OFF"));
+  return h_flex22().flex_none().items_center().gap(8).child(div25().relative().flex_none().w(36).h(18).rounded_full().bg(on ? t.accent : t.background).border(1).border_color(on ? t.accent : t.lineStrong).child(div25().absolute().top(2).left(on ? 20 : 2).w(12).h(12).rounded_full().bg(on ? t.textInverse : t.secondary))).child(div25().flex_none().w(28).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(on ? t.accentText : t.hint).child(on ? "ON" : "OFF"));
 }
 function selectControl(look, text, open) {
   const { t } = look;
-  return h_flex21().flex_none().h(look.row + 4).px(8).gap(8).items_center().bg(open ? t.accentSoft : t.background).border(1).border_color(open ? t.accent : t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.text).child(text.toUpperCase()).child(div25().text_color(open ? t.accentText : t.hint).child(open ? "▴" : "▾"));
+  return h_flex22().flex_none().h(look.row + 4).px(8).gap(8).items_center().bg(open ? t.accentSoft : t.background).border(1).border_color(open ? t.accent : t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.text).child(text.toUpperCase()).child(div25().text_color(open ? t.accentText : t.hint).child(open ? "▴" : "▾"));
 }
 function actionControl(look, text) {
   const { t } = look;
-  return h_flex21().flex_none().h(look.row + 4).px(8).items_center().bg(t.background).border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.accentText).child(text);
+  return h_flex22().flex_none().h(look.row + 4).px(8).items_center().bg(t.background).border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).font_weight(600).text_color(t.accentText).child(text);
 }
 
 class SettingsTab {
@@ -11054,11 +11481,11 @@ class SettingsTab {
   themeDropdown(look) {
     const { t } = look;
     const current = themeMode();
-    const menu = v_flex22().id("git-theme-dropdown").mt(4).bg(t.panel).border(1).border_color(t.lineStrong).rounded(2).shadow_md().overflow_hidden();
+    const menu = v_flex23().id("git-theme-dropdown").mt(4).bg(t.panel).border(1).border_color(t.lineStrong).rounded(2).shadow_md().overflow_hidden();
     for (const [index, option] of THEME_OPTIONS.entries()) {
       const focused = index === this.themeCursor;
       const chosen = option.mode === current;
-      menu.child(h_flex21().id(`git-theme-option-${option.mode}`).h(look.row + 8).px(10).gap(10).items_center().cursor_pointer().border_l(2).border_color(focused ? t.accent : "#00000000").when(index > 0, (el) => el.border_t(1).border_color(t.rule)).when(focused, (el) => el.bg(t.accentSoft)).when(!focused, (el) => el.hover((style) => style.bg(t.hover))).child(div25().flex_none().w(14).text_color(t.accentText).font_weight(700).child(chosen ? "✓" : "")).child(div25().flex_none().w(64).text_size(Math.max(10, look.size - 1)).font_weight(chosen || focused ? 600 : 400).text_color(chosen || focused ? t.accentText : t.text).child(option.label.toUpperCase())).child(div25().flex_1().truncate().text_color(t.secondary).child(option.description)).on_click((_, cx) => {
+      menu.child(h_flex22().id(`git-theme-option-${option.mode}`).h(look.row + 8).px(10).gap(10).items_center().cursor_pointer().border_l(2).border_color(focused ? t.accent : "#00000000").when(index > 0, (el) => el.border_t(1).border_color(t.rule)).when(focused, (el) => el.bg(t.accentSoft)).when(!focused, (el) => el.hover((style) => style.bg(t.hover))).child(div25().flex_none().w(14).text_color(t.accentText).font_weight(700).child(chosen ? "✓" : "")).child(div25().flex_none().w(64).text_size(Math.max(10, look.size - 1)).font_weight(chosen || focused ? 600 : 400).text_color(chosen || focused ? t.accentText : t.text).child(option.label.toUpperCase())).child(div25().flex_1().truncate().text_color(t.secondary).child(option.description)).on_click((_, cx) => {
         cx.stop_propagation();
         this.themeCursor = index;
         this.handle.focus();
@@ -11077,15 +11504,15 @@ class SettingsTab {
   }
   render(look) {
     const { t } = look;
-    const body = v_flex22().p(8).gap(8);
+    const body = v_flex23().p(8).gap(8);
     for (const [index, row] of this.rows().entries()) {
       const active = index === this.selected;
-      const card = v_flex22().id(`git-setting-${row.id}`).p(8).gap(4).border(1).border_l(2).border_color(active ? t.accent : t.rule).when(active, (el) => el.bg(t.accentSoft)).when(!active, (el) => el.bg(t.background).hover((style) => style.bg(t.hover))).on_click((_, cx) => {
+      const card = v_flex23().id(`git-setting-${row.id}`).p(8).gap(4).border(1).border_l(2).border_color(active ? t.accent : t.rule).when(active, (el) => el.bg(t.accentSoft)).when(!active, (el) => el.bg(t.background).hover((style) => style.bg(t.hover))).on_click((_, cx) => {
         this.selected = index;
         this.handle.focus();
         row.activate(cx);
         cx.notify();
-      }).child(h_flex21().h(look.row + 4).items_center().gap(8).whitespace_nowrap().child(div25().font_weight(600).text_color(t.text).child(padToWidth(row.label, LABEL_WIDTH))).child(this.rowControl(look, row)).child(div25().text_color(t.secondary).child(row.status))).child(div25().h(look.row).truncate().text_color(t.hint).child(`${" ".repeat(LABEL_WIDTH)}${row.description}`));
+      }).child(h_flex22().h(look.row + 4).items_center().gap(8).whitespace_nowrap().child(div25().font_weight(600).text_color(t.text).child(padToWidth(row.label, LABEL_WIDTH))).child(this.rowControl(look, row)).child(div25().text_color(t.secondary).child(row.status))).child(div25().h(look.row).truncate().text_color(t.hint).child(`${" ".repeat(LABEL_WIDTH)}${row.description}`));
       if (row.kind === "select" && this.themeOpen)
         card.child(this.themeDropdown(look));
       body.child(card);
@@ -11095,7 +11522,7 @@ class SettingsTab {
 }
 
 // src/ui/workspaces.ts
-import { Button as Button5, h_flex as h_flex23 } from "gpui-base";
+import { Button as Button6, h_flex as h_flex24 } from "gpui-base";
 import {
   div as div27
 } from "gpui-kit";
@@ -11208,7 +11635,7 @@ async function inspectProject(gitAt, root, previous, fresh, repository) {
 }
 
 // src/ui/workspaces/picker.ts
-import { h_flex as h_flex22, v_flex as v_flex23 } from "gpui-base";
+import { h_flex as h_flex23, v_flex as v_flex24 } from "gpui-base";
 import { div as div26 } from "gpui-kit";
 
 // src/ui/workspaces/rows.ts
@@ -11292,7 +11719,7 @@ var CHROME2 = 6;
 var FRAME = 2;
 function rowElement2(look, row, index) {
   const { t } = look;
-  const line = h_flex22().flex_1().min_w(0).overflow_hidden();
+  const line = h_flex23().flex_1().min_w(0).overflow_hidden();
   if (index < 9)
     line.child(div26().text_color(t.hint).child("[")).child(div26().text_color(t.accent).font_weight(700).child(String(index + 1))).child(div26().text_color(t.hint).child("] "));
   else
@@ -11344,7 +11771,7 @@ function openWorkspacePicker(overlay, options) {
     key,
     render: (look) => {
       const rows = options.rows();
-      return v_flex23().size_full().min_h(0).child(v_flex23().flex_1().min_h(0).child(list.render(look, {
+      return v_flex24().size_full().min_h(0).child(v_flex24().flex_1().min_h(0).child(list.render(look, {
         length: rows.length,
         focused: true,
         row: ({ index }) => rowElement2(look, rows[index], index),
@@ -11425,7 +11852,7 @@ function gitAt(on) {
   return (cwd) => (args) => exec5("git", args, { cwd, on });
 }
 function line2(look, spans) {
-  return h_flex23().flex_none().h(look.row).min_w(0).whitespace_nowrap().overflow_hidden().children(spanElements(look, spans));
+  return h_flex24().flex_none().h(look.row).min_w(0).whitespace_nowrap().overflow_hidden().children(spanElements(look, spans));
 }
 function fitted(width, prefix, suffix) {
   return Math.max(1, Math.min(Math.max(1, width - prefix - suffix), Math.max(1, width - prefix)));
@@ -11780,7 +12207,7 @@ class WorkspacesBox {
   title(look) {
     if (!this.refreshing || this.loaded && !this.announced)
       return "Workspaces";
-    return h_flex23().child(spinner(look)).child(this.loaded ? " Refreshing Workspaces" : " Loading Workspaces");
+    return h_flex24().child(spinner(look)).child(this.loaded ? " Refreshing Workspaces" : " Loading Workspaces");
   }
   nameSpans(row, look, spans, reserved) {
     const { t } = look;
@@ -11803,13 +12230,13 @@ class WorkspacesBox {
     const marker = switching ? [] : this.active(row) ? [{ text: padToWidth(GLYPH.marker, ICON_CELLS + 1), color: t.accent }] : [{ text: " ", icon, color: t.hint }];
     const spans = this.nameSpans(row, look, marker, switching ? ICON_CELLS + 1 : 0);
     const content = line2(look, spans).flex_1();
-    const result = h_flex23().flex_none().h(look.row).min_w(0);
+    const result = h_flex24().flex_none().h(look.row).min_w(0);
     if (switching)
-      result.child(h_flex23().flex_none().w((ICON_CELLS + 1) * look.cell).child(spinner(look)));
+      result.child(h_flex24().flex_none().w((ICON_CELLS + 1) * look.cell).child(spinner(look)));
     result.child(content);
     const actions = row.kind.type === "project" && (focusedRow || this.hovered === index) && this.width > 3;
     if (actions)
-      result.child(Button5.new(`git-workspace-remove-${index}`).accessibility_label("Remove Project").flex_none().h(look.row).text_color(t.error).hover((style) => style.bg(t.hover)).child("[-]").on_click((_, cx) => {
+      result.child(Button6.new(`git-workspace-remove-${index}`).accessibility_label("Remove Project").flex_none().h(look.row).text_color(t.error).hover((style) => style.bg(t.hover)).child("[-]").on_click((_, cx) => {
         cx.stop_propagation();
         this.selected = index;
         this.removeProject(cx);
@@ -11892,7 +12319,7 @@ class WorkspacesBox {
   addButton(look) {
     const { t } = look;
     const wide = this.width >= ADD_WIDE;
-    return Button5.new("git-workspace-add").accessibility_label("Add Project").flex_none().h(look.row).px(6).items_center().border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(t.accentText).font_weight(600).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).child(wide ? "+ ADD PROJECT" : "+").on_click((_, cx) => {
+    return Button6.new("git-workspace-add").accessibility_label("Add Project").flex_none().h(look.row).px(6).items_center().border(1).border_color(t.lineStrong).rounded(2).text_size(Math.max(10, look.size - 2)).text_color(t.accentText).font_weight(600).hover((style) => style.bg(t.accentSoft).border_color(t.accent)).child(wide ? "+ ADD PROJECT" : "+").on_click((_, cx) => {
       cx.stop_propagation();
       this.add(cx);
       cx.notify();
@@ -11901,7 +12328,7 @@ class WorkspacesBox {
   sections(look) {
     const { t } = look;
     const wide = this.width >= ADD_WIDE;
-    const projects = h_flex23().w_full().items_center().gap(6).child(sectionLabel(look, "Projects", { rule: true }));
+    const projects = h_flex24().w_full().items_center().gap(6).child(sectionLabel(look, "Projects", { rule: true }));
     if (wide)
       projects.child(this.addButton(look));
     const children = [
@@ -11910,7 +12337,7 @@ class WorkspacesBox {
       this.header(look, PROJECTS_HEADER, projects)
     ];
     if (!wide)
-      children.push(this.header(look, PROJECTS_HEADER + 1, h_flex23().w_full().justify_end().child(this.addButton(look))));
+      children.push(this.header(look, PROJECTS_HEADER + 1, h_flex24().w_full().justify_end().child(this.addButton(look))));
     return children;
   }
   render(look) {
@@ -12004,6 +12431,7 @@ class Session {
   watched = null;
   statusRequest = 0;
   operation = null;
+  headerHeight = 0;
   body = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   active = true;
   fetching = false;
@@ -12270,7 +12698,13 @@ class Session {
     const tab = this.tabs[this.tab];
     const repository = this.repository;
     const path = repository?.state === "ready" ? repository.root : this.source.current()?.cwd ?? "";
-    const root = v_flex24().id("git").relative().size_full().min_h(0).bg(view.t.background).text_color(view.t.text).font_family(view.font).text_size(view.size).line_height(`${view.row}px`).child(this.shell.header(view)).child(v_flex24().id("git-body").flex_1().min_h(0).min_w(0).p(6).overflow_hidden().on_size_change((size, cx) => {
+    const bodyPadding = 6;
+    const root = v_flex25().id("git").relative().size_full().min_h(0).bg(view.t.background).text_color(view.t.text).font_family(view.font).text_size(view.size).line_height(`${view.row}px`).child(this.shell.header(view).id("git-header").on_size_change((size, cx) => {
+      if (size.height === this.headerHeight)
+        return;
+      this.headerHeight = size.height;
+      cx.notify();
+    })).child(v_flex25().id("git-body").flex_1().min_h(0).min_w(0).p(bodyPadding).overflow_hidden().on_size_change((size, cx) => {
       const cols = Math.floor(size.width / view.screenCell);
       const rows = Math.floor(size.height / view.screenRow);
       if (cols === this.body.cols && rows === this.body.rows)
@@ -12286,7 +12720,8 @@ class Session {
       progress: this.operation ?? this.workspaces.progress() ?? (this.loading ? "Refreshing repository" : null),
       error: this.error ?? this.repositoryError
     })).on_modifiers_changed((event, cx) => this.shell.modifiersChanged(event.modifiers.alt, cx)).on_key_down((event, cx) => this.shell.keyDown(event, cx)).track_focus(this.root);
-    const dialog = this.overlay.render(view);
+    const commitList = this.tab === "graph" ? this.graph.commitListRegion(view, this.body) : undefined;
+    const dialog = this.overlay.render(view, commitList && commitList.height > 0 ? { ...commitList, top: this.headerHeight * (view.row / view.screenRow) + bodyPadding + commitList.top } : undefined);
     return dialog ? root.child(dialog) : root;
   }
 }

@@ -1,7 +1,15 @@
 import type { AsyncContext, Context } from "gpui-kit";
 import type { RebaseTarget } from "../git/rebase.ts";
 import type { BranchTarget } from "../git/ref-operations.ts";
-import { type GitOperation, operationPreview, ReviewedOperation, recoveryCommands } from "../git/workflows.ts";
+import {
+  type GitOperation,
+  operationPreview,
+  RefChangedError,
+  ReviewedOperation,
+  readTagObject,
+  recoveryCommands,
+  reviewGraphBranchAction,
+} from "../git/workflows.ts";
 import type { ChangesTab } from "./changes.ts";
 import { BranchManager, openNamePrompt } from "./commands/branch.ts";
 import {
@@ -29,6 +37,8 @@ import type { PickerRow } from "./overlay.ts";
 import type { AppShortcut, CommandHandler, GraphAction, QuickAction, QuickActionState, Services } from "./shell.ts";
 import { DIALOG } from "./theme.ts";
 import type { WorkspacesBox } from "./workspaces.ts";
+
+type GraphBranchTarget = { reference: string; expected: string; protectDefault: boolean };
 
 const QUICK: Record<QuickAction, CommandId> = {
   fetch: "fetch",
@@ -257,6 +267,116 @@ export class Commands implements CommandHandler, CommandHost {
       rebase: (target, cx) => this.openRebaseEditor(target, cx),
       reset: (target, cx) => this.openResetFlow(target, cx),
     }).open(cx);
+  }
+
+  editGraphTag(action: "rename" | "delete", name: string, commit: string, cx: Context): void {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git) return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const expected = await readTagObject(git, name, commit);
+        if (!stillOpen()) return;
+        if (action === "delete") {
+          overlay.open({
+            kind: "confirm",
+            title: "Delete local tag",
+            lines: [`Delete the local tag ${name}?`],
+            primary: "[Enter] Delete",
+            onConfirm: (cx) => {
+              if (current()) this.run("tag", { kind: "delete-tag", name, expected }, cx);
+            },
+          });
+        } else this.openGraphTagRename(name, expected, current);
+      } catch (error) {
+        if (!stillOpen()) return;
+        if (error instanceof RefChangedError) this.services.refresh("history", cx);
+        this.fail(action === "delete" ? "Delete tag" : "Rename tag", errorMessage(error), cx);
+      }
+      cx.notify();
+    });
+  }
+
+  private openGraphTagRename(name: string, expected: string, current: () => boolean): void {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename local tag",
+      fields: [{ label: "Name", value: name }],
+      onSubmit: ([value], cx) => {
+        if (!current()) return "The repository changed.";
+        const next = value?.trim();
+        if (!next) return "Enter a tag name.";
+        if (next === name) return "Enter a different tag name.";
+        this.run("tag", { kind: "rename-tag", name, next, expected }, cx);
+        return null;
+      },
+    });
+  }
+
+  editGraphBranch(action: "rename" | "delete", name: string, commit: string, cx: Context): void {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git) return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const target = { reference: `refs/heads/${name}`, expected: commit, protectDefault: true };
+    const kind = action === "delete" ? "delete-branch" : "rename-branch";
+    const stillOpen = () => context === this.services.context() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const review = await reviewGraphBranchAction(git, { kind, ...target });
+        if (!stillOpen()) return;
+        if (action === "delete") this.openGraphBranchDelete(name, target, context, review);
+        else this.openGraphBranchRename(name, target, context);
+      } catch (error) {
+        if (!stillOpen()) return;
+        if (error instanceof RefChangedError) this.services.refresh("history", cx);
+        this.fail(action === "delete" ? "Delete branch" : "Rename branch", errorMessage(error), cx);
+      }
+      cx.notify();
+    });
+  }
+
+  private openGraphBranchDelete(
+    name: string,
+    target: GraphBranchTarget,
+    context: string,
+    { needsForce, worktree }: { needsForce: boolean; worktree?: string },
+  ): void {
+    const title = worktree ? "Remove worktree and delete branch" : "Delete branch";
+    const deleteLabel = needsForce ? "Force delete" : "Delete";
+    const lines = worktree ? [`Remove this worktree and delete ${name}?`, worktree] : [`Delete ${name}?`];
+    if (needsForce) lines.push("The branch is not fully merged. Its commits may lose their branch reference.");
+    this.services.overlay.open({
+      kind: "confirm",
+      title: needsForce && !worktree ? "Force delete branch" : title,
+      lines,
+      primary: worktree ? `[Enter] Remove and ${deleteLabel.toLowerCase()}` : `[Enter] ${deleteLabel}`,
+      onConfirm: (cx) => {
+        if (context !== this.services.context()) return;
+        this.run("branches", { kind: "delete-branch", ...target, force: needsForce, removeWorktree: worktree }, cx);
+      },
+    });
+  }
+
+  private openGraphBranchRename(name: string, target: GraphBranchTarget, context: string): void {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename branch",
+      fields: [{ label: "Name", value: name }],
+      onSubmit: ([value], cx) => {
+        if (context !== this.services.context()) return "The repository changed.";
+        const next = value?.trim();
+        if (!next) return "Enter a branch name.";
+        if (next === name) return "Enter a different branch name.";
+        this.run("branches", { kind: "rename-branch", ...target, name: next }, cx);
+        return null;
+      },
+    });
   }
 
   confirm(command: CommandId, operation: GitOperation, cx: AsyncContext): void {

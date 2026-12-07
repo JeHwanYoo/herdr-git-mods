@@ -1,12 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readRebasePlan, runRebase } from "../../src/git/rebase.ts";
 import { readBranches } from "../../src/git/ref-operations.ts";
 import { readRemotes } from "../../src/git/remotes.ts";
 import type { GitResult } from "../../src/git/repository.ts";
-import { ReviewedOperation } from "../../src/git/workflows.ts";
+import { ReviewedOperation, readTagObject, reviewGraphBranchAction } from "../../src/git/workflows.ts";
 
 const ENV = {
   ...process.env,
@@ -157,6 +157,69 @@ test("branch rename and delete refuse moved branches and worktree checkouts", as
   expect(await must(dir, "branch", "--list", "renamed")).toContain("renamed");
 });
 
+test("graph branch actions refuse a branch that became the remote default", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  await must(dir, "branch", "release/stable");
+  await must(dir, "update-ref", "refs/remotes/origin/release/stable", head);
+  const runner = (args: string[]) => git(dir, args);
+  const target = { reference: "refs/heads/release/stable", expected: head, protectDefault: true };
+  const rename = await ReviewedOperation.review(runner, { kind: "rename-branch", name: "renamed", ...target });
+  const remove = await ReviewedOperation.review(runner, { kind: "delete-branch", ...target });
+  await must(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/stable");
+  await expect(rename.run(runner)).rejects.toThrow("default branch");
+  await expect(remove.run(runner)).rejects.toThrow("default branch");
+  expect(await must(dir, "rev-parse", target.reference)).toBe(head);
+});
+
+test("graph branch deletion distinguishes unmerged changes and a deleted ref", async () => {
+  const dir = await repo();
+  const main = await commit(dir, "a.txt", "a\n", "base");
+  await must(dir, "switch", "-c", "feature");
+  const feature = await commit(dir, "b.txt", "b\n", "feature change");
+  await must(dir, "switch", "main");
+  const runner = (args: string[]) => git(dir, args);
+  const target = {
+    kind: "delete-branch" as const,
+    reference: "refs/heads/feature",
+    expected: feature,
+    protectDefault: true,
+  };
+  expect(await reviewGraphBranchAction(runner, target)).toEqual({ needsForce: true });
+  await expect((await ReviewedOperation.review(runner, target)).run(runner)).rejects.toThrow();
+  expect(await must(dir, "rev-parse", target.reference)).toBe(feature);
+  await (await ReviewedOperation.review(runner, { ...target, force: true })).run(runner);
+  await expect(reviewGraphBranchAction(runner, target)).rejects.toThrow("already been deleted");
+  expect(await must(dir, "rev-parse", "HEAD")).toBe(main);
+});
+
+test("reviewed branch deletion preserves a dirty worktree and can remove a missing worktree registration", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  const tree = `${dir}-tree`;
+  const moved = `${tree}-moved`;
+  folders.push(tree, moved);
+  await must(dir, "worktree", "add", "-b", "feature", tree);
+  const runner = (args: string[]) => git(dir, args);
+  const target = {
+    kind: "delete-branch" as const,
+    reference: "refs/heads/feature",
+    expected: head,
+    protectDefault: true,
+  };
+  expect(await reviewGraphBranchAction(runner, target)).toEqual({ needsForce: false, worktree: tree });
+  const deletion = await ReviewedOperation.review(runner, { ...target, removeWorktree: tree });
+  await writeFile(join(tree, "a.txt"), "uncommitted\n");
+  await expect(deletion.run(runner)).rejects.toThrow();
+  expect(await Bun.file(join(tree, "a.txt")).text()).toBe("uncommitted\n");
+  expect(await must(dir, "rev-parse", target.reference)).toBe(head);
+  await rename(tree, moved);
+  await deletion.run(runner);
+  expect(await must(dir, "worktree", "list", "--porcelain")).not.toContain(tree);
+  await expect(reviewGraphBranchAction(runner, target)).rejects.toThrow("already been deleted");
+  expect(await Bun.file(join(moved, "a.txt")).text()).toBe("uncommitted\n");
+});
+
 test("discarding tracked changes keeps untracked files and stops when HEAD moved", async () => {
   const dir = await repo();
   const head = await commit(dir, "a.txt", "a\n", "base");
@@ -188,4 +251,61 @@ test("push refuses a changed branch", async () => {
   await must(dir, "switch", "main");
   await push.run(runner);
   expect(await must(remote, "rev-parse", "main")).toBe(await must(dir, "rev-parse", "HEAD"));
+});
+
+test("renaming and deleting local tags use the reviewed object", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  await must(dir, "tag", "-a", "v1", "-m", "release notes");
+  await must(dir, "tag", "taken");
+  const runner = (args: string[]) => git(dir, args);
+  const expected = await readTagObject(runner, "v1", head);
+  const rename = { kind: "rename-tag" as const, name: "v1", expected };
+  await expect((await ReviewedOperation.review(runner, { ...rename, next: "taken" })).run(runner)).rejects.toThrow();
+  expect(await must(dir, "rev-parse", "refs/tags/v1")).toBe(expected);
+  expect(await must(dir, "rev-parse", "refs/tags/taken")).toBe(head);
+  await (await ReviewedOperation.review(runner, { ...rename, next: "release/v1" })).run(runner);
+  expect(await must(dir, "rev-parse", "refs/tags/release/v1")).toBe(expected);
+  await expect(readTagObject(runner, "v1", head)).rejects.toThrow("already been deleted");
+  const remove = await ReviewedOperation.review(runner, { kind: "delete-tag", name: "release/v1", expected });
+  await must(dir, "tag", "-f", "release/v1", head);
+  await expect(remove.run(runner)).rejects.toThrow();
+  expect(await must(dir, "rev-parse", "refs/tags/release/v1")).toBe(head);
+  await (await ReviewedOperation.review(runner, { kind: "delete-tag", name: "release/v1", expected: head })).run(
+    runner,
+  );
+  expect(await must(dir, "tag", "--list")).toBe("taken");
+});
+
+test("push includes only the selected tags, or all tags when requested", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  const remote = `${dir}-remote.git`;
+  folders.push(remote);
+  await must(dir, "init", "--bare", "-b", "main", remote);
+  await must(dir, "remote", "add", "origin", remote);
+  await must(dir, "config", "push.followTags", "true");
+  await must(dir, "tag", "-a", "v1", "-m", "first");
+  await must(dir, "tag", "v2");
+  await must(dir, "tag", "v3");
+  const runner = (args: string[]) => git(dir, args);
+  const push = { kind: "push" as const, force: false, remote: "origin", branch: "main" };
+  await (await ReviewedOperation.review(runner, push)).run(runner);
+  expect(await must(remote, "rev-parse", "main")).toBe(head);
+  expect(await must(remote, "tag", "--list")).toBe("");
+  await (await ReviewedOperation.review(runner, { ...push, tags: { kind: "selected", names: ["v2", "v3"] } })).run(
+    runner,
+  );
+  expect(await must(remote, "tag", "--list")).toBe("v2\nv3");
+  await (await ReviewedOperation.review(runner, { ...push, tags: { kind: "all" } })).run(runner);
+  expect(await must(remote, "tag", "--list")).toBe("v1\nv2\nv3");
+  const originalTag = await must(remote, "rev-parse", "refs/tags/v1");
+  await must(dir, "tag", "-f", "v1", head);
+  const replace = await ReviewedOperation.review(runner, {
+    ...push,
+    force: true,
+    tags: { kind: "selected", names: ["v1"] },
+  });
+  await expect(replace.run(runner)).rejects.toThrow();
+  expect(await must(remote, "rev-parse", "refs/tags/v1")).toBe(originalTag);
 });

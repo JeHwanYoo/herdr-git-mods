@@ -62,6 +62,8 @@ export interface CommandHandler {
   quickActionState(action: QuickAction): QuickActionState;
   openPalette(cx: Context): void;
   shortcut(shortcut: AppShortcut, cx: Context): boolean;
+  editGraphTag(action: "rename" | "delete", name: string, commit: string, cx: Context): void;
+  editGraphBranch(action: "rename" | "delete", name: string, commit: string, cx: Context): void;
   release(): void;
 }
 
