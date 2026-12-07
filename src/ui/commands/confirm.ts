@@ -1,11 +1,12 @@
-import { v_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { type AsyncContext, type Context, div, type Element, type KeyEvent } from "gpui-kit";
+import { readTagNames } from "../../git/ref-operations.ts";
 import { commitSubject, type GitOperation, operationPreview } from "../../git/workflows.ts";
 import { shortCommit } from "../shell.ts";
 import { DIALOG, type Look } from "../theme.ts";
-import { dialogFooter, footerHint } from "../widgets.ts";
+import { dialogFooter } from "../widgets.ts";
 import { type CommandId, TITLES } from "./catalog.ts";
-import type { CommandHost } from "./host.ts";
+import { type CommandHost, errorMessage } from "./host.ts";
 
 const RECOVERY = "The repository may change. Conflicts are left intact for recovery.";
 const FORCE = "Overwrites the remote branch. The lease refuses the push when the remote moved since your last fetch.";
@@ -97,6 +98,10 @@ export function openConfirm(host: CommandHost, command: CommandId, operation: Gi
 
 class PushConfirm {
   private operation: Extract<GitOperation, { kind: "push" }>;
+  private readonly repository: string;
+  private tagError = "";
+  private loadingTags = false;
+  private tagsEnabled = false;
 
   constructor(
     private readonly host: CommandHost,
@@ -104,6 +109,8 @@ class PushConfirm {
     private readonly details: Facts,
   ) {
     this.operation = { ...operation };
+    this.repository = host.services.context();
+    this.tagsEnabled = !!operation.tags;
   }
 
   open(): void {
@@ -125,8 +132,115 @@ class PushConfirm {
   }
 
   private submit(cx: Context): void {
+    if (this.tagsEnabled && !this.operation.tags) return;
     this.host.services.overlay.close(cx);
-    this.host.run("push", { ...this.operation }, cx);
+    if (this.repository === this.host.services.context())
+      this.host.run("push", { ...this.operation, tags: this.tagsEnabled ? this.operation.tags : undefined }, cx);
+  }
+
+  private chooseTags(cx: Context): void {
+    const { overlay } = this.host.services;
+    const git = this.host.services.git();
+    if (!git || !this.tagsEnabled || this.loadingTags) return;
+    const opened = overlay.current();
+    this.loadingTags = true;
+    this.tagError = "";
+    cx.spawn(async (cx) => {
+      try {
+        const names = await readTagNames(git);
+        if (opened !== overlay.current() || !this.tagsEnabled || this.repository !== this.host.services.context())
+          return;
+        if (!names.length) {
+          this.tagError = "No local tags.";
+          return;
+        }
+        const selected = this.operation.tags?.kind === "selected" ? this.operation.tags.names : [];
+        const checked = new Set(names.filter((name) => selected.includes(name)));
+        overlay.open({
+          kind: "picker",
+          title: "Choose tags to push",
+          width: DIALOG.medium,
+          placeholder: "Type a tag name",
+          rows: names.map((name) => ({ id: name, label: name })),
+          footer: () => `${checked.size} selected · [Enter] Toggle`,
+          primary: "[Ctrl+Enter] Apply",
+          multiple: {
+            checked,
+            onApply: (names) => {
+              this.operation.tags = names.length ? { kind: "selected", names } : undefined;
+              this.open();
+            },
+          },
+          onCancel: () => this.open(),
+        });
+      } catch (error) {
+        if (opened === overlay.current()) this.tagError = errorMessage(error);
+      } finally {
+        this.loadingTags = false;
+        cx.notify();
+      }
+    });
+  }
+
+  private toggleTags(): void {
+    this.tagsEnabled = !this.tagsEnabled;
+    this.tagError = "";
+  }
+
+  private tagControls(look: Look): Element {
+    const { t } = look;
+    const tags = this.operation.tags;
+    const selected = tags?.kind === "selected" ? tags.names.length : 0;
+    return v_flex()
+      .min_w(0)
+      .child(
+        div()
+          .id("git-push-tags")
+          .h(look.row)
+          .text_color(t.hint)
+          .cursor_pointer()
+          .child(`[${this.tagsEnabled ? "x" : " "}] Tags  [T]`)
+          .on_click((_, cx) => {
+            this.toggleTags();
+            cx.notify();
+          }),
+      )
+      .when(this.tagsEnabled, (el) =>
+        el
+          .child(
+            h_flex()
+              .min_w(0)
+              .pl(4 * look.cell)
+              .gap(look.cell)
+              .child(
+                div()
+                  .id("git-push-tags-all")
+                  .text_color(tags?.kind === "all" ? t.accentText : t.hint)
+                  .cursor_pointer()
+                  .child("All  [A]")
+                  .on_click((_, cx) => {
+                    this.operation.tags = { kind: "all" };
+                    this.tagError = "";
+                    cx.notify();
+                  }),
+              )
+              .child(
+                div()
+                  .id("git-push-choose-tags")
+                  .text_color(selected ? t.accentText : t.hint)
+                  .cursor_pointer()
+                  .child(`Choose Tags…  [C]${selected ? ` (${selected})` : ""}`)
+                  .on_click((_, cx) => {
+                    this.chooseTags(cx);
+                    cx.notify();
+                  }),
+              ),
+          )
+          .when(this.loadingTags, (body) => body.child(div().text_color(t.hint).child("Loading tags…")))
+          .when(!!this.tagError, (body) =>
+            body.child(div().whitespace_normal().text_color(t.error).child(this.tagError)),
+          ),
+      );
   }
 
   private key(event: KeyEvent, cx: Context): boolean {
@@ -134,6 +248,11 @@ class PushConfirm {
     else if (event.keystroke === "left") this.cycle(-1);
     else if (event.keystroke === "right") this.cycle(1);
     else if (event.keystroke === "space") this.operation.force = !this.operation.force;
+    else if (event.keystroke === "t") this.toggleTags();
+    else if (event.keystroke === "a" && this.tagsEnabled) {
+      this.operation.tags = { kind: "all" };
+      this.tagError = "";
+    } else if (event.keystroke === "c" && this.tagsEnabled) this.chooseTags(cx);
     else return false;
     return true;
   }
@@ -143,7 +262,13 @@ class PushConfirm {
     const fallback = this.host.context().remotes[0] === this.operation.remote ? " (default)" : "";
     return v_flex()
       .min_w(0)
-      .child(div().whitespace_normal().child(describe(this.operation, this.details)))
+      .child(
+        div()
+          .whitespace_normal()
+          .child(
+            describe({ ...this.operation, tags: this.tagsEnabled ? this.operation.tags : undefined }, this.details),
+          ),
+      )
       .child(div().h(look.row))
       .child(
         div()
@@ -169,11 +294,16 @@ class PushConfirm {
             cx.notify();
           }),
       )
-      .child(footerHint(look, TITLES.push))
+      .child(this.tagControls(look))
       .child(
         dialogFooter(
           look,
-          { id: "git-push-run", label: "[Enter] Run", onClick: (cx) => this.submit(cx) },
+          {
+            id: "git-push-run",
+            label: "[Enter] Run",
+            enabled: !this.tagsEnabled || !!this.operation.tags,
+            onClick: (cx) => this.submit(cx),
+          },
           { id: "git-push-cancel", label: "[Esc] Cancel", onClick: (cx) => this.host.services.overlay.close(cx) },
         ),
       );

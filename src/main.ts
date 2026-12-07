@@ -92,6 +92,7 @@ class Session {
   private watched: string | null = null;
   private statusRequest = 0;
   private operation: string | null = null;
+  private headerHeight = 0;
   private body: BodySize = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   private active = true;
   private fetching = false;
@@ -369,6 +370,7 @@ class Session {
     const tab = this.tabs[this.tab];
     const repository = this.repository;
     const path = repository?.state === "ready" ? repository.root : (this.source.current()?.cwd ?? "");
+    const bodyPadding = 6;
     const root = v_flex()
       .id("git")
       .relative()
@@ -379,14 +381,23 @@ class Session {
       .font_family(view.font)
       .text_size(view.size)
       .line_height(`${view.row}px`)
-      .child(this.shell.header(view))
+      .child(
+        this.shell
+          .header(view)
+          .id("git-header")
+          .on_size_change((size, cx) => {
+            if (size.height === this.headerHeight) return;
+            this.headerHeight = size.height;
+            cx.notify();
+          }),
+      )
       .child(
         v_flex()
           .id("git-body")
           .flex_1()
           .min_h(0)
           .min_w(0)
-          .p(6)
+          .p(bodyPadding)
           .overflow_hidden()
           .on_size_change((size, cx) => {
             const cols = Math.floor(size.width / view.screenCell);
@@ -411,7 +422,13 @@ class Session {
       .on_modifiers_changed((event, cx) => this.shell.modifiersChanged(event.modifiers.alt, cx))
       .on_key_down((event, cx) => this.shell.keyDown(event, cx))
       .track_focus(this.root);
-    const dialog = this.overlay.render(view);
+    const commitList = this.tab === "graph" ? this.graph.commitListRegion(view, this.body) : undefined;
+    const dialog = this.overlay.render(
+      view,
+      commitList && commitList.height > 0
+        ? { ...commitList, top: this.headerHeight * (view.row / view.screenRow) + bodyPadding + commitList.top }
+        : undefined,
+    );
     return dialog ? root.child(dialog) : root;
   }
 }

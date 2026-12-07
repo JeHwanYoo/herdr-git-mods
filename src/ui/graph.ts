@@ -24,7 +24,7 @@ import { showResult } from "./commands/result.ts";
 import { Inspect, workingChanges } from "./graph/inspect.ts";
 import { curveLanes, glyphLanes, type LaneViewport } from "./graph/lanes.ts";
 import { buildLayout, type LayoutRow, layoutWidth, ROW_HEIGHT } from "./graph/layout.ts";
-import { commitDetail, commitTitle, graphViewWidth } from "./graph/rows.ts";
+import { commitDetail, commitRefList, commitTitle, graphViewWidth } from "./graph/rows.ts";
 import {
   type BodySize,
   type GraphAction,
@@ -841,9 +841,30 @@ export class GraphTab implements TabView {
       v_flex()
         .flex_1()
         .min_w(0)
-        .child(commitTitle(look, commit, text))
+        .child(commitTitle(look, commit, text, (cx) => this.openCommitRefs(commit, cx)))
         .child(commitDetail(look, commit, text)),
     );
+  }
+
+  private openCommitRefs(commit: Commit, cx: Context): void {
+    const { overlay } = this.services;
+    const context = this.services.context();
+    overlay.open({
+      kind: "custom",
+      title: "Commit refs",
+      width: DIALOG.wide,
+      height: Math.min(commit.refs.length * 2 + 2, 16),
+      dismissOnClick: true,
+      placement: "commit-list",
+      render: (look) =>
+        commitRefList(look, commit.refs, (action, ref, cx) => {
+          if (context !== this.services.context()) return;
+          const commands = this.services.commands();
+          if (ref.kind === "tag") commands.editGraphTag(action, ref.name, commit.sha, cx);
+          else commands.editGraphBranch(action, ref.name, commit.sha, cx);
+        }),
+    });
+    cx.notify();
   }
 
   private clickRow(row: number, cx: Context): void {
@@ -929,9 +950,17 @@ export class GraphTab implements TabView {
       .child(this.inspect.renderPreview(look, { cols: third, rows: height }, onFocus).flex_1().h_full());
   }
 
+  commitListRegion(look: Look, size: BodySize): { top: number; height: number } {
+    return { top: look.row + 8 + 6, height: rows(look, this.commitListRows(size)) };
+  }
+
+  private commitListRows(size: BodySize): number {
+    return Math.round((Math.max(0, size.rows - 2) * 58) / 100);
+  }
+
   render(look: Look, size: BodySize): Element {
     const available = Math.max(0, size.rows - 2);
-    const listRows = Math.round((available * 58) / 100);
+    const listRows = this.commitListRows(size);
     return v_flex()
       .id("git-graph")
       .size_full()

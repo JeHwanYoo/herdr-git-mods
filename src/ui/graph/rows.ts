@@ -1,7 +1,7 @@
-import { h_flex } from "gpui-base";
-import { div, type Element } from "gpui-kit";
+import { Button, h_flex, v_flex } from "gpui-base";
+import { type Context, div, type Element } from "gpui-kit";
 import { authorRelative, type Commit, type CommitRef, type CommitRefKind } from "../../git/history.ts";
-import { ICON_CELLS, type IconName } from "../icons.ts";
+import type { IconName } from "../icons.ts";
 import { shortCommit } from "../shell.ts";
 import type { Color, Look, Palette } from "../theme.ts";
 import { type CellSpan, displayWidth, spanElements, spansWidth, truncateToWidth } from "../widgets.ts";
@@ -30,27 +30,75 @@ function badgeStyle(
   return styles[kind];
 }
 
+function badgeSpan(reference: CommitRef, t: Palette, name = reference.name): CellSpan {
+  const { icon, symbol, bg, border, color } = badgeStyle(reference.kind, t);
+  return icon ? { text: ` ${name} `, icon, bg, border, color } : { text: ` ${symbol} ${name} `, bg, border, color };
+}
+
+const BADGE_GAP: CellSpan = { text: " " };
+
 function badgeSpans(references: readonly CommitRef[], width: number, t: Palette): CellSpan[] {
-  const spans: CellSpan[] = [];
-  let remaining = width - 1;
+  const visible: CellSpan[] = [];
+  let remaining = width;
   for (const reference of references) {
-    const separator = spans.length ? 1 : 0;
-    const available = remaining - separator;
-    const { icon, symbol, bg, border, color } = badgeStyle(reference.kind, t);
-    const fixed = (icon ? ICON_CELLS : 1) + 3;
-    if (available <= fixed) break;
-    const name = truncateToWidth(reference.name, available - fixed);
-    const badgeWidth = fixed + displayWidth(name);
-    if (separator) {
-      spans.push({ text: " " });
-      remaining -= 1;
+    const badge = badgeSpan(reference, t);
+    const cost = spansWidth([badge, BADGE_GAP]);
+    if (cost > remaining) {
+      const nameWidth = remaining - spansWidth([badgeSpan(reference, t, ""), BADGE_GAP]);
+      if (nameWidth > 1) visible.push(badgeSpan(reference, t, truncateToWidth(reference.name, nameWidth)), BADGE_GAP);
+      break;
     }
-    if (icon) spans.push({ text: ` ${name} `, icon, bg, border, color });
-    else spans.push({ text: ` ${symbol} ${name} `, bg, border, color });
-    remaining -= badgeWidth;
+    visible.push(badge, BADGE_GAP);
+    remaining -= cost;
   }
-  if (spans.length) spans.push({ text: " " });
-  return spans;
+  return visible;
+}
+
+export function commitRefList(
+  look: Look,
+  references: readonly CommitRef[],
+  edit: (action: "rename" | "delete", reference: CommitRef, cx: Context) => void,
+): Element {
+  return v_flex()
+    .id("git-graph-ref-list")
+    .min_w(0)
+    .min_h(0)
+    .flex_1()
+    .gap(4)
+    .overflow_y_scroll()
+    .whitespace_nowrap()
+    .children(
+      references.map((reference, index) => {
+        const available = reference.kind === "local" || reference.kind === "tag" ? (["rename", "delete"] as const) : [];
+        return h_flex()
+          .flex_none()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .id(`git-graph-ref-name-${index}`)
+              .flex_1()
+              .min_w(0)
+              .overflow_x_scroll()
+              .children(spanElements(look, [badgeSpan(reference, look.t)])),
+          )
+          .children(
+            available.map((action) =>
+              Button.new(`git-graph-ref-${action}-${index}`)
+                .flex_none()
+                .px(6)
+                .text_color(action === "delete" ? look.t.error : look.t.accentText)
+                .hover((style) => style.bg(look.t.hover))
+                .child(action === "rename" ? "Rename" : "Delete")
+                .on_click((_, cx) => {
+                  cx.stop_propagation();
+                  edit(action, reference, cx);
+                }),
+            ),
+          );
+      }),
+    );
 }
 
 function subjectSpans(prose: string, t: Palette): CellSpan[] {
@@ -73,21 +121,25 @@ export interface CommitText {
   bold: boolean;
 }
 
-function titleSpans(look: Look, commit: Commit, subjectWidth: number): CellSpan[] {
-  const { t } = look;
-  if (!commit.sha) return [{ text: truncateToWidth("Uncommitted changes", subjectWidth), color: t.hint, bold: true }];
-  const badges = badgeSpans(
-    commit.refs,
-    Math.min(Math.max(0, subjectWidth - MIN_SUBJECT_WIDTH), Math.floor(subjectWidth / 2)),
-    t,
-  );
-  return [
-    ...badges,
-    ...subjectSpans(truncateToWidth(commit.subject, Math.max(0, subjectWidth - spansWidth(badges))), t),
-  ];
-}
-
-function line(look: Look, left: CellSpan[], right: CellSpan | null, bold: boolean): Element {
+function line(
+  look: Look,
+  left: CellSpan[],
+  right: CellSpan | null,
+  bold: boolean,
+  refMenu?: { index: number; open: (cx: Context) => void },
+): Element {
+  const elements = spanElements(look, left);
+  if (refMenu) {
+    elements[refMenu.index]
+      ?.id("git-graph-ref-menu")
+      .accessibility_label("Open commit refs")
+      .cursor_pointer()
+      .hover((style) => style.bg(look.t.hover))
+      .on_click((_, cx) => {
+        cx.stop_propagation();
+        refMenu.open(cx);
+      });
+  }
   return h_flex()
     .h(look.row)
     .min_w(0)
@@ -95,19 +147,44 @@ function line(look: Look, left: CellSpan[], right: CellSpan | null, bold: boolea
     .overflow_hidden()
     .whitespace_nowrap()
     .when(bold, (el) => el.font_weight(700))
-    .child(h_flex().flex_1().min_w(0).overflow_hidden().children(spanElements(look, left)))
+    .child(h_flex().flex_1().min_w(0).overflow_hidden().children(elements))
     .when(!!right, (el) => el.children(spanElements(look, right ? [right] : [])).child(div().flex_none().w(look.cell)));
 }
 
-export function commitTitle(look: Look, commit: Commit, text: CommitText): Element {
+export function commitTitle(look: Look, commit: Commit, text: CommitText, openRefs: (cx: Context) => void): Element {
   const textWidth = Math.max(0, text.width - text.gutter);
   const time =
     commit.sha && text.width >= TIME_MIN_WIDTH
       ? truncateToWidth(authorRelative(commit, text.nowSeconds), TIME_WIDTH)
       : "";
   const timeWidth = time ? displayWidth(time) + 2 : 0;
-  const spans = titleSpans(look, commit, Math.max(0, textWidth - timeWidth));
-  return line(look, spans, time ? { text: time, color: look.t.hint } : null, text.bold);
+  const subjectWidth = Math.max(0, textWidth - timeWidth);
+  if (!commit.sha)
+    return line(
+      look,
+      [{ text: truncateToWidth("Uncommitted changes", subjectWidth), color: look.t.hint, bold: true }],
+      null,
+      text.bold,
+    );
+
+  const menu: CellSpan = {
+    text: "[...]",
+    bg: look.t.badgeOther,
+    border: look.t.badgeOtherBorder,
+    color: look.t.accentText,
+  };
+  const hasRefs = commit.refs.length > 0;
+  const menuWidth = hasRefs ? spansWidth([menu, BADGE_GAP]) : 0;
+  const badgeBudget = Math.min(subjectWidth - MIN_SUBJECT_WIDTH, Math.floor(subjectWidth / 2));
+  const badges = badgeSpans(commit.refs, Math.max(0, badgeBudget - menuWidth), look.t);
+  const prefix = hasRefs ? [...badges, menu, BADGE_GAP] : badges;
+  return line(
+    look,
+    [...prefix, ...subjectSpans(truncateToWidth(commit.subject, subjectWidth - spansWidth(prefix)), look.t)],
+    time ? { text: time, color: look.t.hint } : null,
+    text.bold,
+    hasRefs ? { index: badges.length, open: openRefs } : undefined,
+  );
 }
 
 export function commitDetail(look: Look, commit: Commit, text: CommitText): Element {

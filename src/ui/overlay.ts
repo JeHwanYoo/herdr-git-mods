@@ -27,7 +27,8 @@ export interface PickerSpec {
   selected?: string;
   primary?: string;
   secondary?: string;
-  onChoose: (row: PickerRow, cx: Context) => void;
+  onChoose?: (row: PickerRow, cx: Context) => void;
+  multiple?: { checked: Set<string>; onApply: (ids: string[], cx: Context) => void };
   onCancel?: (cx: Context) => void;
 }
 
@@ -68,6 +69,8 @@ export interface CustomSpec {
   title: string | { text: string; tone: Tone };
   width?: number;
   height?: number;
+  dismissOnClick?: boolean;
+  placement?: "commit-list";
   render: (look: Look) => Element;
   key?: (event: KeyEvent, cx: Context) => boolean;
   onCancel?: (cx: Context) => void;
@@ -204,8 +207,13 @@ export class Overlay {
   private choose(spec: PickerSpec, cx: Context): void {
     const row = this.pickerRows(spec)[this.list.selected];
     if (!row) return;
+    if (spec.multiple) {
+      const { checked } = spec.multiple;
+      if (!checked.delete(row.id)) checked.add(row.id);
+      return;
+    }
     this.close(cx);
-    spec.onChoose(row, cx);
+    spec.onChoose?.(row, cx);
   }
 
   private confirm(spec: ConfirmSpec, cx: Context): void {
@@ -225,7 +233,10 @@ export class Overlay {
 
   private primary(cx: Context): void {
     const spec = this.spec;
-    if (spec?.kind === "picker") this.choose(spec, cx);
+    if (spec?.kind === "picker" && spec.multiple) {
+      this.close(cx);
+      spec.multiple.onApply([...spec.multiple.checked], cx);
+    } else if (spec?.kind === "picker") this.choose(spec, cx);
     else if (spec?.kind === "confirm") this.confirm(spec, cx);
     else if (spec?.kind === "form") this.submit(spec, cx);
   }
@@ -236,6 +247,8 @@ export class Overlay {
     let handled = true;
     if (spec.kind === "custom" && spec.key?.(event, cx)) handled = true;
     else if (event.keystroke === "escape") this.cancel(cx);
+    else if (event.keystroke === "enter" && spec.kind === "picker" && spec.multiple && !event.modifiers.control)
+      this.choose(spec, cx);
     else if (event.keystroke === "enter" && spec.kind !== "custom") this.primary(cx);
     else if (spec.kind === "picker") {
       const outcome = this.list.key(event, this.pickerRows(spec).length, !(spec.search ?? true));
@@ -319,6 +332,14 @@ export class Overlay {
               return h_flex()
                 .flex_1()
                 .min_w(0)
+                .when(!!spec.multiple, (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .w(cols(look, 4))
+                      .child(spec.multiple?.checked.has(row.id) ? "[x]" : "[ ]"),
+                  ),
+                )
                 .child(
                   div()
                     .flex_none()
@@ -406,7 +427,7 @@ export class Overlay {
       .child(spec.render(look));
   }
 
-  render(look: Look): Element | null {
+  render(look: Look, commitList: { top: number; height: number } | undefined): Element | null {
     const spec = this.spec;
     if (!spec) return null;
     const title =
@@ -418,9 +439,35 @@ export class Overlay {
             .font_weight(600)
             .child(spec.title.text.toUpperCase());
     const width = spec.width ?? (spec.kind === "picker" ? DIALOG.wide : DIALOG.medium);
+    const dismiss =
+      spec.kind === "custom" && spec.dismissOnClick
+        ? (cx: Context) => {
+            this.cancel(cx);
+            cx.notify();
+          }
+        : undefined;
     const frame = dialogFrame(look, { id: "git-dialog", title, width }, this.body(look, spec))
       .track_focus(this.handle)
-      .on_key_down((event, cx) => this.key(event, cx));
+      .on_key_down((event, cx) => this.key(event, cx))
+      .when(!!dismiss, (el) =>
+        el.on_click((_, cx) => {
+          cx.stop_propagation();
+          dismiss?.(cx);
+        }),
+      );
+    const region = spec.kind === "custom" && spec.placement === "commit-list" ? commitList : undefined;
+    const content = region
+      ? v_flex()
+          .absolute()
+          .top(region.top)
+          .left(0)
+          .right(0)
+          .h(region.height)
+          .px(16)
+          .items_center()
+          .justify_center()
+          .child(frame)
+      : frame;
     return v_flex()
       .id("git-dialog-layer")
       .absolute()
@@ -429,7 +476,10 @@ export class Overlay {
       .bg(look.t.scrim)
       .items_center()
       .justify_center()
-      .on_mouse_down("left", (_, cx) => cx.stop_propagation())
-      .child(frame);
+      .on_mouse_down("left", (_, cx) => {
+        cx.stop_propagation();
+        dismiss?.(cx);
+      })
+      .child(content);
   }
 }
