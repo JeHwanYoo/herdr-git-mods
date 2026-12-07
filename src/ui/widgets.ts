@@ -27,6 +27,7 @@ function charWidth(character: string): number {
 }
 
 export function displayWidth(text: string): number {
+  if (/^[ -~]*$/.test(text)) return text.length;
   let width = 0;
   for (const character of text) width += charWidth(character);
   return width;
