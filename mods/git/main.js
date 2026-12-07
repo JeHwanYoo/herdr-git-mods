@@ -1,4 +1,4 @@
-// Herdr Git Mods v0.6.1
+// Herdr Git Mods v0.6.2
 
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
@@ -6136,7 +6136,7 @@ import { Button as Button3, h_flex as h_flex12, v_flex as v_flex12 } from "gpui-
 import { div as div13 } from "gpui-kit";
 
 // src/version.ts
-var VERSION = "0.6.1";
+var VERSION = "0.6.2";
 var BUNDLE_ASSET = "main.js";
 var BUNDLE_LIMIT = 1024 * 1024;
 function bundleHeader(version) {
