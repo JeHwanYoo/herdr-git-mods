@@ -1,4 +1,5 @@
 import { branchName, readDefaultBranches } from "./ref-operations.ts";
+import { type RemoteBranchOperation, runRemoteBranch } from "./remote-branches.ts";
 import type { RunGit } from "./repository.ts";
 
 export type ResetMode = "soft" | "mixed" | "hard";
@@ -6,6 +7,7 @@ export type ResetMode = "soft" | "mixed" | "hard";
 export type PushTags = { kind: "all" } | { kind: "selected"; names: readonly string[] };
 
 export type GitOperation =
+  | RemoteBranchOperation
   | { kind: "discard-tracked"; head: string }
   | { kind: "fetch" }
   | { kind: "pull" }
@@ -117,6 +119,10 @@ function operationArgs(operation: GitOperation): string[] {
 export function operationPreview(operation: GitOperation): string {
   if (operation.kind === "rename-tag") return `Rename local tag ${operation.name} to ${operation.next}`;
   if (operation.kind === "delete-tag") return `Delete local tag ${operation.name}`;
+  if (operation.kind === "checkout-remote") return `Checkout ${operation.remote}/${operation.name}`;
+  if (operation.kind === "delete-remote-branch") return `Delete ${operation.name} on ${operation.remote}`;
+  if (operation.kind === "rename-remote-branch")
+    return `Rename ${operation.name} to ${operation.next} on ${operation.remote}`;
   const command = `git ${operationArgs(operation).join(" ")}`;
   if (operation.kind === "delete-branch" && operation.removeWorktree)
     return `git worktree remove -- "${operation.removeWorktree}"\n${command}`;
@@ -351,6 +357,12 @@ export class ReviewedOperation {
 
   private async apply(git: RunGit): Promise<string> {
     await guard(git, this.operation);
+    if (
+      this.operation.kind === "checkout-remote" ||
+      this.operation.kind === "rename-remote-branch" ||
+      this.operation.kind === "delete-remote-branch"
+    )
+      return runRemoteBranch(git, this.operation);
     if (this.operation.kind === "rename-tag" || this.operation.kind === "delete-tag")
       return editTag(git, this.operation);
     const result = await git(["-c", "core.editor=true", ...operationArgs(this.operation)]);

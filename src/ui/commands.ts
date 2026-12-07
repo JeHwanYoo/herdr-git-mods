@@ -1,6 +1,7 @@
 import type { AsyncContext, Context } from "gpui-kit";
 import type { RebaseTarget } from "../git/rebase.ts";
 import type { BranchTarget } from "../git/ref-operations.ts";
+import { type RemoteBranch, resolveRemoteBranch } from "../git/remote-branches.ts";
 import {
   type GitOperation,
   operationPreview,
@@ -267,6 +268,72 @@ export class Commands implements CommandHandler, CommandHost {
       rebase: (target, cx) => this.openRebaseEditor(target, cx),
       reset: (target, cx) => this.openResetFlow(target, cx),
     }).open(cx);
+  }
+
+  editGraphRemote(action: "checkout" | "rename" | "delete", name: string, commit: string, cx: Context): void {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git) return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const branch = await resolveRemoteBranch(git, name, commit);
+        if (!stillOpen()) return;
+        if (action === "rename") this.openRemoteRename(branch, current);
+        else this.confirmRemoteBranch(action, branch, current);
+      } catch (error) {
+        if (!stillOpen()) return;
+        this.fail("Remote branch", errorMessage(error), cx);
+      }
+      cx.notify();
+    });
+  }
+
+  private openRemoteRename(branch: RemoteBranch, current: () => boolean): void {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename remote branch",
+      lines: [
+        `Renames ${branch.name} on ${branch.remote}.`,
+        "Local branches and their upstream settings are unchanged.",
+      ],
+      fields: [{ label: "New branch name", value: branch.name }],
+      primary: "[Enter] Rename",
+      onSubmit: ([value], cx) => {
+        if (!current()) return "The repository changed.";
+        const next = value?.trim();
+        if (!next || next === branch.name) return "Enter a different branch name.";
+        this.run("branches", { ...branch, kind: "rename-remote-branch", next }, cx);
+        return null;
+      },
+    });
+  }
+
+  private confirmRemoteBranch(action: "checkout" | "delete", branch: RemoteBranch, current: () => boolean): void {
+    const checkout = action === "checkout";
+    const ref = `${branch.remote}/${branch.name}`;
+    this.services.overlay.open({
+      kind: "confirm",
+      title: checkout ? "Checkout remote branch" : "Delete remote branch",
+      lines: checkout
+        ? [`Checkout ${ref}?`, `Creates or switches to a local branch tracking ${ref}.`]
+        : [`Delete ${branch.name} on ${branch.remote}?`, "Local branches are unchanged."],
+      primary: checkout ? "[Enter] Checkout" : "[Enter] Delete",
+      onConfirm: (cx) => {
+        if (!current()) return;
+        this.run(
+          checkout ? "checkout" : "branches",
+          {
+            ...branch,
+            kind: checkout ? "checkout-remote" : "delete-remote-branch",
+          },
+          cx,
+        );
+      },
+    });
   }
 
   editGraphTag(action: "rename" | "delete", name: string, commit: string, cx: Context): void {

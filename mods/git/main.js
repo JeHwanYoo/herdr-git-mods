@@ -1,4 +1,4 @@
-// Herdr Git Mods v0.6.0
+// Herdr Git Mods v0.6.1
 
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
@@ -4854,8 +4854,84 @@ ${paths.slice(0, 5).join(`
   }
 }
 
-// src/git/ref-operations.ts
+// src/git/remote-branches.ts
 async function must(git, args) {
+  const result = await git(args);
+  if (result.code !== 0)
+    throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
+  return result.stdout.trim();
+}
+async function resolveRemoteBranch(git, name, expected) {
+  const remotes = (await must(git, ["remote"])).split(`
+`);
+  const remote = remotes.filter((remote) => name.startsWith(`${remote}/`)).sort((a, b) => b.length - a.length)[0];
+  if (!remote)
+    throw new Error("The remote is no longer configured.");
+  return { remote, name: name.slice(remote.length + 1), expected };
+}
+async function reviewRemoteChange(git, branch, next) {
+  const urls = (await must(git, ["remote", "get-url", "--push", "--all", "--", branch.remote])).split(`
+`);
+  const [url] = urls;
+  if (!url || urls.length !== 1)
+    throw new Error("A remote branch change requires exactly one push destination.");
+  const ref = `refs/heads/${branch.name}`;
+  const output = await must(git, ["ls-remote", "--symref", "--", url, "HEAD", ref, ...next ? [next] : []]);
+  const lines = output.split(`
+`);
+  const head = lines.find((line) => line.startsWith("ref: refs/heads/") && line.endsWith("\tHEAD"));
+  if (!head)
+    throw new Error("Could not identify the remote default branch.");
+  if (head === `ref: ${ref}	HEAD`)
+    throw new Error("The remote default branch cannot be renamed or deleted.");
+  if (!lines.includes(`${branch.expected}	${ref}`))
+    throw new Error("The remote branch changed or was deleted. Fetch and try again.");
+  if (next && lines.some((line) => line.endsWith(`	${next}`)))
+    throw new Error("A branch with the new name already exists on the remote.");
+}
+async function checkout(git, branch) {
+  const tracking = `refs/remotes/${branch.remote}/${branch.name}`;
+  const remoteRef = await must(git, ["show-ref", "--verify", "--hash", tracking]);
+  if (remoteRef !== branch.expected)
+    throw new Error("The remote-tracking branch changed. Refresh and try again.");
+  const ref = `refs/heads/${branch.name}`;
+  const branches = await must(git, ["for-each-ref", "--format=%(refname)%00%(upstream)", ref]);
+  const local = branches.split(`
+`).find((line) => line.startsWith(`${ref}\x00`));
+  if (local && local !== `${ref}\x00${tracking}`)
+    throw new Error(`Local branch ${branch.name} already exists with a different upstream.`);
+  await must(git, local ? ["switch", "--no-guess", "--", branch.name] : ["switch", "--track", "-c", branch.name, "--", tracking]);
+  return `Checked out ${branch.name}, tracking ${branch.remote}/${branch.name}.`;
+}
+async function runRemoteBranch(git, operation) {
+  if (operation.kind === "checkout-remote")
+    return checkout(git, operation);
+  const ref = `refs/heads/${operation.name}`;
+  const next = operation.kind === "rename-remote-branch" ? `refs/heads/${operation.next}` : null;
+  if (next === ref)
+    throw new Error("Enter a different branch name.");
+  if (next)
+    await must(git, ["check-ref-format", next]);
+  await reviewRemoteChange(git, operation, next);
+  const result = await git([
+    "push",
+    "--no-follow-tags",
+    `--force-with-lease=${ref}:${operation.expected}`,
+    ...next ? ["--atomic", `--force-with-lease=${next}:`] : [],
+    "--",
+    operation.remote,
+    ...next ? [`${operation.expected}:${next}`] : [],
+    `:${ref}`
+  ]);
+  const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join(`
+`);
+  if (result.code !== 0)
+    throw new Error(output || "The remote rejected the branch change.");
+  return output;
+}
+
+// src/git/ref-operations.ts
+async function must2(git, args) {
   const result = await git(args);
   if (result.code !== 0)
     throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
@@ -4868,12 +4944,12 @@ function branchName(reference) {
   return reference;
 }
 async function readTagNames(git) {
-  const output = await must(git, ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)", "refs/tags/"]);
+  const output = await must2(git, ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)", "refs/tags/"]);
   return output.split(`
 `).filter(Boolean);
 }
 async function readDefaultBranches(git) {
-  const output = await must(git, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/"]);
+  const output = await must2(git, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/"]);
   const defaults = new Set;
   for (const line of output.split(`
 `)) {
@@ -4898,7 +4974,7 @@ async function readDefaultBranches(git) {
   return defaults;
 }
 async function readBranches(git) {
-  const output = await must(git, [
+  const output = await must2(git, [
     "for-each-ref",
     "--sort=refname",
     "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(symref)%00%(worktreepath)",
@@ -4916,7 +4992,7 @@ async function readBranches(git) {
   return branches.sort((left, right) => Number(!left.current) - Number(!right.current) || Number(!left.reference.startsWith("refs/heads/")) - Number(!right.reference.startsWith("refs/heads/")) || branchName(left.reference).localeCompare(branchName(right.reference)));
 }
 async function readBranchTargets2(git) {
-  const output = await must(git, [
+  const output = await must2(git, [
     "for-each-ref",
     "--sort=refname",
     "--format=%(refname)%00%(refname:short)%00%(objectname)",
@@ -5015,6 +5091,12 @@ function operationPreview(operation) {
     return `Rename local tag ${operation.name} to ${operation.next}`;
   if (operation.kind === "delete-tag")
     return `Delete local tag ${operation.name}`;
+  if (operation.kind === "checkout-remote")
+    return `Checkout ${operation.remote}/${operation.name}`;
+  if (operation.kind === "delete-remote-branch")
+    return `Delete ${operation.name} on ${operation.remote}`;
+  if (operation.kind === "rename-remote-branch")
+    return `Rename ${operation.name} to ${operation.next} on ${operation.remote}`;
   const command = `git ${operationArgs(operation).join(" ")}`;
   if (operation.kind === "delete-branch" && operation.removeWorktree)
     return `git worktree remove -- "${operation.removeWorktree}"
@@ -5034,30 +5116,30 @@ async function read(git, args) {
   const result = await git(args);
   return result.code === 0 ? result.stdout.trim() : null;
 }
-async function must2(git, args) {
+async function must3(git, args) {
   const result = await git(args);
   if (result.code !== 0)
     throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
   return result.stdout.trim();
 }
 async function remoteNames(git) {
-  return (await must2(git, ["remote"])).split(`
+  return (await must3(git, ["remote"])).split(`
 `).filter(Boolean);
 }
 async function untrackedContent(git) {
-  const paths = (await must2(git, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\x00").filter(Boolean);
+  const paths = (await must3(git, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\x00").filter(Boolean);
   const hashes = [];
   for (let index = 0;index < paths.length; index += 100)
-    hashes.push(await must2(git, ["hash-object", "--no-filters", "--", ...paths.slice(index, index + 100)]));
+    hashes.push(await must3(git, ["hash-object", "--no-filters", "--", ...paths.slice(index, index + 100)]));
   return hashes;
 }
 async function fingerprint(git) {
   return JSON.stringify([
     await read(git, ["rev-parse", "--verify", "HEAD"]),
     await read(git, ["symbolic-ref", "--quiet", "HEAD"]),
-    await must2(git, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-    await must2(git, ["diff", "--binary", "--no-ext-diff"]),
-    await must2(git, ["diff", "--cached", "--binary", "--no-ext-diff"]),
+    await must3(git, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
+    await must3(git, ["diff", "--binary", "--no-ext-diff"]),
+    await must3(git, ["diff", "--cached", "--binary", "--no-ext-diff"]),
     await untrackedContent(git)
   ]);
 }
@@ -5067,7 +5149,7 @@ class RefChangedError extends Error {
 async function checkBranch(git, operation, allowWorktree = false) {
   if (!operation.reference.startsWith("refs/heads/"))
     throw new Error("Only local branches can be changed.");
-  const record = await must2(git, [
+  const record = await must3(git, [
     "for-each-ref",
     "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(worktreepath)%00%(upstream)",
     operation.reference
@@ -5091,7 +5173,7 @@ ${worktree}`);
   return { upstream, worktree };
 }
 async function checkRemovableWorktree(git, reference, path) {
-  const output = await must2(git, ["worktree", "list", "--porcelain", "-z"]);
+  const output = await must3(git, ["worktree", "list", "--porcelain", "-z"]);
   const entries = output.split("\x00\x00").map((entry) => entry.split("\x00"));
   if (entries[0]?.[0] === `worktree ${path}`)
     throw new Error("The primary worktree cannot be removed.");
@@ -5112,7 +5194,7 @@ async function reviewGraphBranchAction(git, operation) {
 }
 async function branchNeedsForce(git, commit, upstream) {
   const tracked = upstream ? await read(git, ["rev-parse", "--verify", "--quiet", `${upstream}^{commit}`]) : null;
-  const base = tracked ?? await must2(git, ["rev-parse", "--verify", "HEAD"]);
+  const base = tracked ?? await must3(git, ["rev-parse", "--verify", "HEAD"]);
   const merged = await git(["merge-base", "--is-ancestor", commit, base]);
   if (merged.code > 1)
     throw new Error(merged.stderr.trim() || "Could not check whether the branch is merged.");
@@ -5126,13 +5208,13 @@ async function branchGuard(git, operation) {
     return;
   if (operation.name === local(operation.reference))
     throw new Error("Enter a different branch name.");
-  await must2(git, ["check-ref-format", `refs/heads/${operation.name}`]);
+  await must3(git, ["check-ref-format", `refs/heads/${operation.name}`]);
 }
 async function guardPush(git, operation) {
   if (operation.tags?.kind === "selected") {
     for (const name of operation.tags.names) {
       const tag = `refs/tags/${name}`;
-      await must2(git, ["check-ref-format", tag]);
+      await must3(git, ["check-ref-format", tag]);
       if (!await read(git, ["show-ref", "--verify", "--hash", tag]))
         throw new Error(`The selected local tag ${name} no longer exists.`);
     }
@@ -5152,8 +5234,8 @@ async function guard(git, operation) {
   await branchGuard(git, operation);
 }
 async function verifyDiscard2(git, head) {
-  const remaining = await must2(git, ["diff", "--name-only", "--ignore-submodules=dirty", head, "--"]);
-  const staged = await must2(git, ["diff", "--cached", "--name-only", head, "--"]);
+  const remaining = await must3(git, ["diff", "--name-only", "--ignore-submodules=dirty", head, "--"]);
+  const staged = await must3(git, ["diff", "--cached", "--name-only", head, "--"]);
   if (remaining || staged)
     throw new Error(`Discard incomplete. Tracked changes remain. Filename case collisions require a case-sensitive filesystem; concurrent edits can also leave changes.
 Some files may already have been restored. Review the file list.
@@ -5168,11 +5250,11 @@ async function removeReviewedWorktree(git, operation, path) {
   await checkRemovableWorktree(git, operation.reference, path);
   if (!operation.force && await branchNeedsForce(git, operation.expected, upstream))
     throw new Error("The branch is no longer fully merged. Review the deletion again.");
-  await must2(git, ["worktree", "remove", "--", path]);
+  await must3(git, ["worktree", "remove", "--", path]);
 }
 async function readTagObject(git, name, commit) {
   const ref = `refs/tags/${name}`;
-  const record = await must2(git, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]);
+  const record = await must3(git, ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]);
   const row = record.split(`
 `).find((line) => line.startsWith(`${ref}\x00`));
   const [, object, symbolic] = (row ?? "").split("\x00");
@@ -5188,14 +5270,14 @@ async function editTag(git, operation) {
   const ref = `refs/tags/${operation.name}`;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(operation.expected))
     throw new Error("Invalid tag object.");
-  await must2(git, ["check-ref-format", ref]);
+  await must3(git, ["check-ref-format", ref]);
   if (operation.kind === "delete-tag") {
-    await must2(git, ["update-ref", "--no-deref", "-d", ref, operation.expected]);
+    await must3(git, ["update-ref", "--no-deref", "-d", ref, operation.expected]);
     return `Deleted local tag ${operation.name}.`;
   }
   const next = `refs/tags/${operation.next}`;
-  await must2(git, ["check-ref-format", next]);
-  await must2(git, [
+  await must3(git, ["check-ref-format", next]);
+  await must3(git, [
     "-c",
     String.raw`alias.herdr-update-refs=!f() { printf "%s\n" "$@" | git update-ref --no-deref --stdin; }; f`,
     "herdr-update-refs",
@@ -5236,6 +5318,8 @@ ${error instanceof Error ? error.message : String(error)}`);
   }
   async apply(git) {
     await guard(git, this.operation);
+    if (this.operation.kind === "checkout-remote" || this.operation.kind === "rename-remote-branch" || this.operation.kind === "delete-remote-branch")
+      return runRemoteBranch(git, this.operation);
     if (this.operation.kind === "rename-tag" || this.operation.kind === "delete-tag")
       return editTag(git, this.operation);
     const result = await git(["-c", "core.editor=true", ...operationArgs(this.operation)]);
@@ -5257,7 +5341,7 @@ async function validateName(git, kind, name) {
   return result.stderr.trim() || `'${name}' is not a valid ${kind} name`;
 }
 async function headMessage(git) {
-  return (await must2(git, ["log", "-1", "--format=%B"])).trimEnd();
+  return (await must3(git, ["log", "-1", "--format=%B"])).trimEnd();
 }
 async function commitSubject(git, sha) {
   return read(git, ["show", "-s", "--format=%s", "--end-of-options", sha]);
@@ -6029,7 +6113,7 @@ import { Button as Button3, h_flex as h_flex12, v_flex as v_flex12 } from "gpui-
 import { div as div13 } from "gpui-kit";
 
 // src/version.ts
-var VERSION = "0.6.0";
+var VERSION = "0.6.1";
 var BUNDLE_ASSET = "main.js";
 var BUNDLE_LIMIT = 1024 * 1024;
 function bundleHeader(version) {
@@ -6546,7 +6630,7 @@ var REBASE_DESCRIPTIONS = {
   fixup: "Combine into the commit below; drop this message",
   drop: "Remove commit"
 };
-async function must3(git, args) {
+async function must4(git, args) {
   const result = await git(args);
   if (result.code !== 0)
     throw new Error(result.stderr.trim() || result.stdout.trim() || "Rebase failed");
@@ -6611,7 +6695,7 @@ async function activePlan(git, head) {
         sha: head,
         author: "",
         date: "",
-        message: (await must3(git, ["log", "-1", "--format=%B"])).trimEnd(),
+        message: (await must4(git, ["log", "-1", "--format=%B"])).trimEnd(),
         action: "edit"
       }
     ],
@@ -6620,19 +6704,19 @@ async function activePlan(git, head) {
   };
 }
 async function readRebasePlan(git, target) {
-  const head = (await must3(git, ["rev-parse", "HEAD"])).trim();
+  const head = (await must4(git, ["rev-parse", "HEAD"])).trim();
   if (await rebaseActive(git))
     return activePlan(git, head);
   const branchResult = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (branchResult.code !== 0)
     throw new Error("Checkout a branch before rebasing.");
-  const sha = (await must3(git, ["rev-parse", "--verify", "--end-of-options", `${target.target}^{commit}`])).trim();
+  const sha = (await must4(git, ["rev-parse", "--verify", "--end-of-options", `${target.target}^{commit}`])).trim();
   let upstream = sha;
   if (target.kind === "inclusive") {
     const parent = await git(["rev-parse", "--verify", "--end-of-options", `${sha}^`]);
     upstream = parent.code === 0 ? parent.stdout.trim() : null;
   }
-  const output = await must3(git, [
+  const output = await must4(git, [
     "log",
     "--topo-order",
     "--date-order",
@@ -6666,11 +6750,11 @@ async function startArgs(git, plan) {
     throw new Error(invalid);
   if (await rebaseActive(git))
     throw new Error("A rebase is already in progress. Reopen Interactive rebase.");
-  const head = (await must3(git, ["rev-parse", "HEAD"])).trim();
+  const head = (await must4(git, ["rev-parse", "HEAD"])).trim();
   const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (head !== plan.head || branch.stdout.trim() !== plan.branch)
     throw new Error("Branch or HEAD changed. Close and reopen Interactive rebase.");
-  if ((await must3(git, ["status", "--porcelain"])).trim())
+  if ((await must4(git, ["status", "--porcelain"])).trim())
     throw new Error("Commit or stash working changes before rebasing.");
   const merge = 'NR == FNR { if ($1 == "pick") key=$2; if ($1 == "update-ref") refs[key]=refs[key] $0 "\\n"; next } { print } $1 == "#" && $2 == "herdr-end" { printf "%s", refs[$3] }';
   const script = plan.updateRefs ? `temporary=$(mktemp "$1.herdr.XXXXXX") || exit 1; printf '%s' ${quote(todo(plan))} | awk ${quote(merge)} "$1" - > "$temporary" && cat "$temporary" > "$1"; result=$?; rm -f "$temporary"; exit "$result"` : `printf '%s' ${quote(todo(plan))} > "$1"`;
@@ -7119,7 +7203,7 @@ import { v_flex as v_flex15 } from "gpui-base";
 import { div as div16 } from "gpui-kit";
 
 // src/git/remotes.ts
-async function must4(git, args) {
+async function must5(git, args) {
   const result = await git(args);
   if (result.code !== 0)
     throw new Error(result.stderr.trim() || `git ${args[0]} exited with ${result.code}`);
@@ -7144,8 +7228,8 @@ async function readRemotes(git) {
   for (const name of names)
     remotes.push({
       name,
-      url: await must4(git, ["remote", "get-url", "--", name]),
-      pushUrl: await must4(git, ["remote", "get-url", "--push", "--", name])
+      url: await must5(git, ["remote", "get-url", "--", name]),
+      pushUrl: await must5(git, ["remote", "get-url", "--push", "--", name])
     });
   return remotes;
 }
@@ -7947,6 +8031,71 @@ class Commands {
       rebase: (target, cx) => this.openRebaseEditor(target, cx),
       reset: (target, cx) => this.openResetFlow(target, cx)
     }).open(cx);
+  }
+  editGraphRemote(action, name, commit, cx) {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git)
+      return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    cx.spawn(async (cx) => {
+      try {
+        const branch = await resolveRemoteBranch(git, name, commit);
+        if (!stillOpen())
+          return;
+        if (action === "rename")
+          this.openRemoteRename(branch, current);
+        else
+          this.confirmRemoteBranch(action, branch, current);
+      } catch (error) {
+        if (!stillOpen())
+          return;
+        this.fail("Remote branch", errorMessage2(error), cx);
+      }
+      cx.notify();
+    });
+  }
+  openRemoteRename(branch, current) {
+    this.services.overlay.open({
+      kind: "form",
+      title: "Rename remote branch",
+      lines: [
+        `Renames ${branch.name} on ${branch.remote}.`,
+        "Local branches and their upstream settings are unchanged."
+      ],
+      fields: [{ label: "New branch name", value: branch.name }],
+      primary: "[Enter] Rename",
+      onSubmit: ([value], cx) => {
+        if (!current())
+          return "The repository changed.";
+        const next = value?.trim();
+        if (!next || next === branch.name)
+          return "Enter a different branch name.";
+        this.run("branches", { ...branch, kind: "rename-remote-branch", next }, cx);
+        return null;
+      }
+    });
+  }
+  confirmRemoteBranch(action, branch, current) {
+    const checkout = action === "checkout";
+    const ref = `${branch.remote}/${branch.name}`;
+    this.services.overlay.open({
+      kind: "confirm",
+      title: checkout ? "Checkout remote branch" : "Delete remote branch",
+      lines: checkout ? [`Checkout ${ref}?`, `Creates or switches to a local branch tracking ${ref}.`] : [`Delete ${branch.name} on ${branch.remote}?`, "Local branches are unchanged."],
+      primary: checkout ? "[Enter] Checkout" : "[Enter] Delete",
+      onConfirm: (cx) => {
+        if (!current())
+          return;
+        this.run(checkout ? "checkout" : "branches", {
+          ...branch,
+          kind: checkout ? "checkout-remote" : "delete-remote-branch"
+        }, cx);
+      }
+    });
   }
   editGraphTag(action, name, commit, cx) {
     const { overlay } = this.services;
@@ -10107,6 +10256,14 @@ var TIME_MIN_WIDTH = 56;
 var TIME_WIDTH = 14;
 var MIN_GRAPH_WIDTH = 3;
 var MIN_SUBJECT_WIDTH = 12;
+var REF_ACTIONS = {
+  local: ["rename", "delete"],
+  tag: ["rename", "delete"],
+  remote: ["checkout", "rename", "delete"],
+  head: [],
+  "remote-head": [],
+  other: []
+};
 function graphViewWidth(width) {
   return Math.min(Math.max(Math.floor(width * 2 / 5), MIN_GRAPH_WIDTH), Math.max(0, width - 1));
 }
@@ -10145,8 +10302,8 @@ function badgeSpans(references, width, t) {
 }
 function commitRefList(look, references, edit) {
   return v_flex20().id("git-graph-ref-list").min_w(0).min_h(0).flex_1().gap(4).overflow_y_scroll().whitespace_nowrap().children(references.map((reference, index) => {
-    const available = reference.kind === "local" || reference.kind === "tag" ? ["rename", "delete"] : [];
-    return h_flex19().flex_none().min_w(0).gap(6).items_center().child(h_flex19().id(`git-graph-ref-name-${index}`).flex_1().min_w(0).overflow_x_scroll().children(spanElements(look, [badgeSpan(reference, look.t)]))).children(available.map((action) => Button5.new(`git-graph-ref-${action}-${index}`).flex_none().px(6).text_color(action === "delete" ? look.t.error : look.t.accentText).hover((style) => style.bg(look.t.hover)).child(action === "rename" ? "Rename" : "Delete").on_click((_, cx) => {
+    const available = REF_ACTIONS[reference.kind];
+    return h_flex19().flex_none().min_w(0).gap(6).items_center().child(h_flex19().id(`git-graph-ref-name-${index}`).flex_1().min_w(0).overflow_x_scroll().children(spanElements(look, [badgeSpan(reference, look.t)]))).children(available.map((action) => Button5.new(`git-graph-ref-${action}-${index}`).flex_none().px(6).text_color(action === "delete" ? look.t.error : look.t.accentText).hover((style) => style.bg(look.t.hover)).child(action.charAt(0).toUpperCase() + action.slice(1)).on_click((_, cx) => {
       cx.stop_propagation();
       edit(action, reference, cx);
     })));
@@ -10937,7 +11094,11 @@ class GraphTab {
         if (context !== this.services.context())
           return;
         const commands = this.services.commands();
-        if (ref.kind === "tag")
+        if (ref.kind === "remote")
+          commands.editGraphRemote(action, ref.name, commit.sha, cx);
+        else if (action === "checkout")
+          return;
+        else if (ref.kind === "tag")
           commands.editGraphTag(action, ref.name, commit.sha, cx);
         else
           commands.editGraphBranch(action, ref.name, commit.sha, cx);
