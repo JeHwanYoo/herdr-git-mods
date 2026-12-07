@@ -1,4 +1,4 @@
-// Herdr Git Mods v0.6.2
+// Herdr Git Mods v0.6.3
 
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
@@ -462,10 +462,7 @@ async function lastCommitTarget(git, head) {
   if (!previous || branch === "refs/heads/main")
     return { kind: "commit", commit: head, parent: previous };
   const base = await branchStart(git, branch);
-  if (!base)
-    return { kind: "commit", commit: head, parent: previous };
-  const ancestor = (await git(["merge-base", "--is-ancestor", base, previous])).code === 0;
-  return { kind: "commit", commit: head, parent: ancestor ? previous : head };
+  return { kind: "commit", commit: head, parent: base === head ? head : previous };
 }
 async function comparisonBetween(git, base, compare) {
   const [parent, commit] = await Promise.all([resolveCommit(git, base), resolveCommit(git, compare)]);
@@ -6136,7 +6133,7 @@ import { Button as Button3, h_flex as h_flex12, v_flex as v_flex12 } from "gpui-
 import { div as div13 } from "gpui-kit";
 
 // src/version.ts
-var VERSION = "0.6.2";
+var VERSION = "0.6.3";
 var BUNDLE_ASSET = "main.js";
 var BUNDLE_LIMIT = 1024 * 1024;
 function bundleHeader(version) {

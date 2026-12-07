@@ -105,6 +105,17 @@ test("Diff Last on a branch without its own commits shows nothing instead of the
   expect(snapshot.changes).toEqual([]);
 });
 
+test("Diff Last shows the tip after rebasing away from the original branch start", async () => {
+  const { dir, run } = await repo();
+  const root = await commitFile(dir, "root", "root");
+  const original = await commitFile(dir, "base", "base");
+  await must(dir, "checkout", "-b", "topic");
+  await commitFile(dir, "feature", "feature");
+  await must(dir, "rebase", "--onto", root, original);
+  const snapshot = await readChanges(run, { kind: "last" });
+  expect(snapshot.changes).toEqual([{ section: "commit", status: "A", path: "feature" }]);
+});
+
 test("Compare and a single commit read name-status between the chosen revisions", async () => {
   const { dir, run } = await repo();
   const root = await commitFile(dir, "a.txt", "one\n");
