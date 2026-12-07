@@ -157,9 +157,7 @@ async function lastCommitTarget(git: RunGit, head: string): Promise<DiffTarget> 
   ]);
   if (!previous || branch === "refs/heads/main") return { kind: "commit", commit: head, parent: previous };
   const base = await branchStart(git, branch);
-  if (!base) return { kind: "commit", commit: head, parent: previous };
-  const ancestor = (await git(["merge-base", "--is-ancestor", base, previous])).code === 0;
-  return { kind: "commit", commit: head, parent: ancestor ? previous : head };
+  return { kind: "commit", commit: head, parent: base === head ? head : previous };
 }
 
 async function comparisonBetween(git: RunGit, base: string, compare: string): Promise<CommitTarget> {
