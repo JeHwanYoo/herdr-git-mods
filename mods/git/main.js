@@ -1131,6 +1131,8 @@ function charWidth(character) {
   return WIDE_RANGES.some(([start, end]) => code >= start && code <= end) ? 2 : 1;
 }
 function displayWidth(text) {
+  if (/^[ -~]*$/.test(text))
+    return text.length;
   let width = 0;
   for (const character of text)
     width += charWidth(character);
@@ -2357,6 +2359,12 @@ class CodeHighlighter {
   constructor(language) {
     this.language = language;
   }
+  previewLine(source) {
+    if (this.block || source.includes("/*"))
+      return this.line(source);
+    const independent = new CodeHighlighter(this.language);
+    return () => independent.line(source);
+  }
   line(source) {
     if (this.language === "text")
       return [{ text: source, kind: "plain" }];
@@ -2695,7 +2703,7 @@ function sourceLines(text, path) {
   const code = highlighter(path);
   const lines = text ? text.replace(/\n$/, "").split(`
 `) : [];
-  return lines.map((line, index) => ({ number: index + 1, text: line, tokens: code.line(line), tone: "plain" }));
+  return lines.map((line, index) => ({ number: index + 1, text: line, tokens: code.previewLine(line), tone: "plain" }));
 }
 function cellWidth(cell) {
   return (cell.gutter ? GUTTER : 0) + cell.tokens.reduce((width, token) => width + displayWidth(token.text), 0);
@@ -2961,7 +2969,7 @@ class CodeView {
   id;
   cursor = 0;
   items = [];
-  cells = [];
+  cells = new Map;
   widest = 0;
   scroll = 0;
   horizontal = 0;
@@ -2974,8 +2982,11 @@ class CodeView {
   set(lines, _language) {
     const same = lines === this.items || lines.length === this.items.length && lines.every((line, index) => line.text === this.items[index]?.text && line.number === this.items[index]?.number);
     this.items = lines;
-    this.cells = lines.map((line) => line.tone === "fold" ? textCell(line.text, "fold") : codeCell(line.number, line.number === null ? null : line.text, line.tokens, line.tone));
-    this.widest = this.cells.reduce((width, cell) => Math.max(width, cellWidth(cell)), 0);
+    this.cells.clear();
+    this.widest = lines.reduce((width, line) => {
+      const text = line.text.includes("\t") ? expandTabs([{ text: line.text, kind: "plain" }])[0]?.text ?? "" : line.text;
+      return Math.max(width, displayWidth(text) + (line.tone === "fold" ? 0 : GUTTER));
+    }, 0);
     if (same) {
       this.cursor = clamp(this.cursor, lines.length);
       return;
@@ -2984,6 +2995,18 @@ class CodeView {
     this.scroll = 0;
     this.horizontal = 0;
     this.selectionState.clear();
+  }
+  cell(row) {
+    const cached = this.cells.get(row);
+    if (cached)
+      return cached;
+    const line = this.items[row];
+    if (!line)
+      return null;
+    const tokens = typeof line.tokens === "function" ? line.tokens() : line.tokens;
+    const cell = line.tone === "fold" ? textCell(line.text, "fold") : codeCell(line.number, line.number === null ? null : line.text, tokens, line.tone);
+    this.cells.set(row, cell);
+    return cell;
   }
   lines() {
     return this.items;
@@ -2998,14 +3021,14 @@ class CodeView {
     this.selectionState.clear();
   }
   reveal(row) {
-    this.cursor = clamp(row, this.cells.length);
+    this.cursor = clamp(row, this.items.length);
     this.follow();
   }
   release() {
     this.selectionState.clear();
   }
   selectable(row) {
-    return this.cells[row]?.number !== null && this.cells[row] !== undefined;
+    return this.items[row]?.number != null;
   }
   follow() {
     const height = Math.max(1, this.measure.rows);
@@ -3015,7 +3038,7 @@ class CodeView {
       this.scroll = this.cursor - height + 1;
   }
   scrollBy(rows) {
-    this.scroll = Math.max(0, Math.min(this.scroll + rows, Math.max(0, this.cells.length - this.measure.rows)));
+    this.scroll = Math.max(0, Math.min(this.scroll + rows, Math.max(0, this.items.length - this.measure.rows)));
   }
   scrollHorizontal(columns) {
     this.horizontal = Math.max(0, Math.min(this.horizontal + columns, Math.max(0, this.widest - this.measure.cols)));
@@ -3040,7 +3063,7 @@ class CodeView {
       const step = moveKey(key, Math.max(1, this.measure.rows));
       if (step === null)
         return false;
-      this.reveal(step === "home" ? 0 : step === "end" ? this.cells.length - 1 : this.cursor + step);
+      this.reveal(step === "home" ? 0 : step === "end" ? this.items.length - 1 : this.cursor + step);
     }
     return true;
   }
@@ -3052,14 +3075,14 @@ class CodeView {
     return true;
   }
   render(look, options) {
-    this.scroll = Math.min(this.scroll, Math.max(0, this.cells.length - 1));
+    this.scroll = Math.min(this.scroll, Math.max(0, this.items.length - 1));
     const selected = new Set(this.selectionState.effective(this.cursor, (row) => this.selectable(row)));
     const first = Math.min(...selected);
     const last = Math.max(...selected);
     return renderColumn(look, {
       id: this.id,
-      cells: (row) => this.cells[row] ?? null,
-      length: this.cells.length,
+      cells: (row) => this.cell(row),
+      length: this.items.length,
       maxWidth: this.widest,
       scroll: this.scroll,
       horizontal: this.horizontal,
@@ -3113,7 +3136,7 @@ class CodeView {
         cx.notify();
       },
       onVertical: (fraction, cx) => {
-        this.scroll = Math.round(fraction * Math.max(0, this.cells.length - this.measure.rows));
+        this.scroll = Math.round(fraction * Math.max(0, this.items.length - this.measure.rows));
         cx.notify();
       },
       onHorizontal: (fraction, cx) => {

@@ -15,6 +15,12 @@ export class CodeHighlighter {
   private block = false;
   constructor(private readonly language: string) {}
 
+  previewLine(source: string): Token[] | (() => Token[]) {
+    if (this.block || source.includes("/*")) return this.line(source);
+    const independent = new CodeHighlighter(this.language);
+    return () => independent.line(source);
+  }
+
   line(source: string): Token[] {
     if (this.language === "text") return [{ text: source, kind: "plain" }];
     const tokens: Token[] = [];
