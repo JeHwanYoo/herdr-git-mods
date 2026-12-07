@@ -10,6 +10,14 @@ const TIME_MIN_WIDTH = 56;
 const TIME_WIDTH = 14;
 const MIN_GRAPH_WIDTH = 3;
 const MIN_SUBJECT_WIDTH = 12;
+const REF_ACTIONS = {
+  local: ["rename", "delete"],
+  tag: ["rename", "delete"],
+  remote: ["checkout", "rename", "delete"],
+  head: [],
+  "remote-head": [],
+  other: [],
+} as const;
 
 export function graphViewWidth(width: number): number {
   return Math.min(Math.max(Math.floor((width * 2) / 5), MIN_GRAPH_WIDTH), Math.max(0, width - 1));
@@ -57,7 +65,7 @@ function badgeSpans(references: readonly CommitRef[], width: number, t: Palette)
 export function commitRefList(
   look: Look,
   references: readonly CommitRef[],
-  edit: (action: "rename" | "delete", reference: CommitRef, cx: Context) => void,
+  edit: (action: "checkout" | "rename" | "delete", reference: CommitRef, cx: Context) => void,
 ): Element {
   return v_flex()
     .id("git-graph-ref-list")
@@ -69,7 +77,7 @@ export function commitRefList(
     .whitespace_nowrap()
     .children(
       references.map((reference, index) => {
-        const available = reference.kind === "local" || reference.kind === "tag" ? (["rename", "delete"] as const) : [];
+        const available = REF_ACTIONS[reference.kind];
         return h_flex()
           .flex_none()
           .min_w(0)
@@ -90,7 +98,7 @@ export function commitRefList(
                 .px(6)
                 .text_color(action === "delete" ? look.t.error : look.t.accentText)
                 .hover((style) => style.bg(look.t.hover))
-                .child(action === "rename" ? "Rename" : "Delete")
+                .child(action.charAt(0).toUpperCase() + action.slice(1))
                 .on_click((_, cx) => {
                   cx.stop_propagation();
                   edit(action, reference, cx);

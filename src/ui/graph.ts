@@ -860,7 +860,9 @@ export class GraphTab implements TabView {
         commitRefList(look, commit.refs, (action, ref, cx) => {
           if (context !== this.services.context()) return;
           const commands = this.services.commands();
-          if (ref.kind === "tag") commands.editGraphTag(action, ref.name, commit.sha, cx);
+          if (ref.kind === "remote") commands.editGraphRemote(action, ref.name, commit.sha, cx);
+          else if (action === "checkout") return;
+          else if (ref.kind === "tag") commands.editGraphTag(action, ref.name, commit.sha, cx);
           else commands.editGraphBranch(action, ref.name, commit.sha, cx);
         }),
     });

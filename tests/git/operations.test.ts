@@ -309,3 +309,49 @@ test("push includes only the selected tags, or all tags when requested", async (
   await expect(replace.run(runner)).rejects.toThrow();
   expect(await must(remote, "rev-parse", "refs/tags/v1")).toBe(originalTag);
 });
+
+test("remote branch checkout creates a tracking branch and reuses it", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  await must(dir, "remote", "add", "origin", ".");
+  await must(dir, "update-ref", "refs/remotes/origin/topic/one", head);
+  const runner = (args: string[]) => git(dir, args);
+  const target = { kind: "checkout-remote" as const, remote: "origin", name: "topic/one", expected: head };
+  const checkout = await ReviewedOperation.review(runner, target);
+  await checkout.run(runner);
+  expect(await must(dir, "branch", "--show-current")).toBe("topic/one");
+  expect(await must(dir, "rev-parse", "--symbolic-full-name", "@{upstream}")).toBe("refs/remotes/origin/topic/one");
+  await must(dir, "switch", "main");
+  await checkout.run(runner);
+  expect(await must(dir, "branch", "--show-current")).toBe("topic/one");
+});
+
+test("remote branch edits protect the default, reject stale refs, and move branches atomically", async () => {
+  const dir = await repo();
+  const head = await commit(dir, "a.txt", "a\n", "base");
+  const remote = `${dir}-remote.git`;
+  folders.push(remote);
+  await must(dir, "init", "--bare", "-b", "main", remote);
+  await must(dir, "remote", "add", "origin", remote);
+  await must(dir, "push", "origin", "HEAD:main", "HEAD:topic/one", "HEAD:occupied");
+  const runner = (args: string[]) => git(dir, args);
+  const target = { remote: "origin", name: "topic/one", expected: head };
+  const remove = { ...target, kind: "delete-remote-branch" as const };
+  const rename = { ...target, kind: "rename-remote-branch" as const, next: "topic/two" };
+  await expect((await ReviewedOperation.review(runner, { ...remove, name: "main" })).run(runner)).rejects.toThrow(
+    "default branch",
+  );
+  await expect((await ReviewedOperation.review(runner, { ...rename, next: "occupied" })).run(runner)).rejects.toThrow(
+    "already exists",
+  );
+  await (await ReviewedOperation.review(runner, rename)).run(runner);
+  expect(await must(remote, "branch", "--list", "topic/one")).toBe("");
+  expect(await must(remote, "rev-parse", "refs/heads/topic/two")).toBe(head);
+  const moved = await commit(dir, "b.txt", "b\n", "move remote");
+  await must(dir, "push", "origin", "HEAD:topic/two");
+  await expect((await ReviewedOperation.review(runner, { ...remove, name: "topic/two" })).run(runner)).rejects.toThrow(
+    "changed",
+  );
+  await (await ReviewedOperation.review(runner, { ...remove, name: "topic/two", expected: moved })).run(runner);
+  expect(await must(remote, "branch", "--list", "topic/two")).toBe("");
+});
