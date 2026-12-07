@@ -3,7 +3,7 @@
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
 import { div as div28, View } from "gpui-kit";
-import { exec as exec6, nextCommand, watchFolder } from "herdr";
+import { checking, exec as exec6, nextCommand, watchFolder } from "herdr";
 
 // src/git/read-sharing.ts
 function shareSummaryReads(git) {
@@ -7616,7 +7616,7 @@ class TargetPicker {
 }
 
 // src/ui/commands/update.ts
-import { appHome as appHome2, checking, exec as exec2, notify as notify2, readTextFile, writeTextFile } from "herdr";
+import { appHome as appHome2, exec as exec2, notify as notify2, readTextFile, writeTextFile } from "herdr";
 
 // src/runtime/mod-release.ts
 import { createHash } from "crypto";
@@ -7704,11 +7704,13 @@ class ModUpdate {
   available = null;
   installing = false;
   active = true;
+  timer;
   constructor(overlay) {
     this.overlay = overlay;
   }
   release() {
     this.active = false;
+    this.timer?.cancel();
   }
   status() {
     if (this.installing)
@@ -7730,10 +7732,8 @@ class ModUpdate {
     return this.pending;
   }
   watch(cx) {
-    if (checking())
-      return;
     this.background(cx);
-    cx.timer.every(UPDATE_TICK, (cx) => this.background(cx));
+    this.timer = cx.timer.every(UPDATE_TICK, (cx) => this.background(cx));
   }
   background(cx) {
     if (!this.active || this.installing)
@@ -12619,6 +12619,7 @@ class Session {
   body = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   active = true;
   fetching = false;
+  commandTask;
   refreshTimer;
   constructor(source, placement, cx) {
     this.source = source;
@@ -12676,10 +12677,12 @@ class Session {
       overlayOpen: () => this.overlay.isOpen()
     });
     changes.activate(cx);
-    this.listenCommands(cx);
-    this.commands.update.watch(cx);
     this.refresh("repository", cx);
-    this.scheduleRefresh(cx);
+    if (!checking()) {
+      this.listenCommands(cx);
+      this.commands.update.watch(cx);
+      this.scheduleRefresh(cx);
+    }
   }
   scheduleRefresh(cx) {
     this.refreshTimer?.cancel();
@@ -12717,6 +12720,7 @@ class Session {
   }
   close() {
     this.active = false;
+    this.commandTask?.cancel();
     this.refreshTimer?.cancel();
     this.statusRequest++;
     this.watched = null;
@@ -12728,7 +12732,7 @@ class Session {
     this.root.release();
   }
   listenCommands(cx) {
-    cx.spawn(async (cx) => {
+    this.commandTask = cx.spawn(async (cx) => {
       while (this.active) {
         const command = await nextCommand();
         if (!this.active)
