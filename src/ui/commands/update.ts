@@ -1,5 +1,5 @@
 import type { Context } from "gpui-kit";
-import { appHome, checking, exec, notify, readTextFile, writeTextFile } from "herdr";
+import { appHome, exec, notify, readTextFile, writeTextFile } from "herdr";
 import { installRelease, latestRelease, type ModRelease } from "../../runtime/mod-release.ts";
 import { BUNDLE_ASSET, BUNDLE_LIMIT, VERSION } from "../../version.ts";
 import type { ConfirmSpec, Overlay } from "../overlay.ts";
@@ -47,11 +47,13 @@ export class ModUpdate {
   private available: ModRelease | null = null;
   private installing = false;
   private active = true;
+  private timer?: ReturnType<Context["timer"]["every"]>;
 
   constructor(private readonly overlay: Overlay) {}
 
   release(): void {
     this.active = false;
+    this.timer?.cancel();
   }
 
   status(): string | null {
@@ -75,9 +77,8 @@ export class ModUpdate {
   }
 
   watch(cx: Context): void {
-    if (checking()) return;
     this.background(cx);
-    cx.timer.every(UPDATE_TICK, (cx) => this.background(cx));
+    this.timer = cx.timer.every(UPDATE_TICK, (cx) => this.background(cx));
   }
 
   private background(cx: Context): void {

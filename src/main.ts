@@ -1,6 +1,6 @@
 import { v_flex } from "gpui-base";
 import { type AsyncContext, type Context, div, type Element, type FocusHandle, View } from "gpui-kit";
-import { exec, nextCommand, watchFolder } from "herdr";
+import { checking, exec, nextCommand, watchFolder } from "herdr";
 import { shareSummaryReads } from "./git/read-sharing.ts";
 import { type Repository, type RunGit, readRepository } from "./git/repository.ts";
 import { RepositoryContext } from "./runtime/context.ts";
@@ -96,6 +96,7 @@ class Session {
   private body: BodySize = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   private active = true;
   private fetching = false;
+  private commandTask?: ReturnType<AsyncContext["spawn"]>;
   private refreshTimer?: ReturnType<AsyncContext["timer"]["every"]>;
 
   constructor(
@@ -161,10 +162,12 @@ class Session {
       overlayOpen: () => this.overlay.isOpen(),
     });
     changes.activate(cx);
-    this.listenCommands(cx);
-    this.commands.update.watch(cx);
     this.refresh("repository", cx);
-    this.scheduleRefresh(cx);
+    if (!checking()) {
+      this.listenCommands(cx);
+      this.commands.update.watch(cx);
+      this.scheduleRefresh(cx);
+    }
   }
 
   private scheduleRefresh(cx: AsyncContext): void {
@@ -206,6 +209,7 @@ class Session {
 
   close(): void {
     this.active = false;
+    this.commandTask?.cancel();
     this.refreshTimer?.cancel();
     this.statusRequest++;
     this.watched = null;
@@ -217,7 +221,7 @@ class Session {
   }
 
   private listenCommands(cx: AsyncContext): void {
-    cx.spawn(async (cx) => {
+    this.commandTask = cx.spawn(async (cx) => {
       while (this.active) {
         const command = await nextCommand();
         if (!this.active) return;
