@@ -1,12 +1,19 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readHistoryPage } from "../../src/git/history.ts";
 import { readRebasePlan, runRebase } from "../../src/git/rebase.ts";
 import { readBranches } from "../../src/git/ref-operations.ts";
 import { readRemotes } from "../../src/git/remotes.ts";
 import type { GitResult } from "../../src/git/repository.ts";
-import { ReviewedOperation, readTagObject, reviewGraphBranchAction } from "../../src/git/workflows.ts";
+import {
+  checkStash,
+  RefChangedError,
+  ReviewedOperation,
+  readTagObject,
+  reviewGraphBranchAction,
+} from "../../src/git/workflows.ts";
 
 const ENV = {
   ...process.env,
@@ -354,4 +361,39 @@ test("remote branch edits protect the default, reject stale refs, and move branc
   );
   await (await ReviewedOperation.review(runner, { ...remove, name: "topic/two", expected: moved })).run(runner);
   expect(await must(remote, "branch", "--list", "topic/two")).toBe("");
+});
+
+test("stash commit refs classify refs/stash, apply/pop/drop safely, and reject stale stash refs", async () => {
+  const dir = await repo();
+  await commit(dir, "a.txt", "base\n", "base");
+  await writeFile(join(dir, "a.txt"), "first stash\n");
+  await must(dir, "stash", "push", "-m", "first");
+  const firstStash = await must(dir, "rev-parse", "refs/stash");
+  const runner = (args: string[]) => git(dir, args);
+
+  const page = await readHistoryPage(runner, { start: null, offset: 0, count: 20 }, null);
+  const stashCommit = page.commits.find((entry) => entry.sha === firstStash);
+  expect(stashCommit?.refs).toContainEqual({ name: "stash", kind: "stash" });
+
+  await (await ReviewedOperation.review(runner, { kind: "stash-apply", expected: firstStash })).run(runner);
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("first stash\n");
+  expect(await must(dir, "rev-parse", "refs/stash")).toBe(firstStash);
+
+  await writeFile(join(dir, "a.txt"), "second stash\n");
+  await must(dir, "stash", "push", "-m", "second");
+  const secondStash = await must(dir, "rev-parse", "refs/stash");
+
+  await expect(checkStash(runner, firstStash)).rejects.toThrow(RefChangedError);
+  await expect(
+    (await ReviewedOperation.review(runner, { kind: "stash-drop", expected: firstStash })).run(runner),
+  ).rejects.toThrow(RefChangedError);
+  expect(await must(dir, "rev-parse", "refs/stash")).toBe(secondStash);
+
+  await (await ReviewedOperation.review(runner, { kind: "stash-drop", expected: secondStash })).run(runner);
+  expect(await must(dir, "rev-parse", "refs/stash")).toBe(firstStash);
+
+  await (await ReviewedOperation.review(runner, { kind: "stash-pop", expected: firstStash })).run(runner);
+  expect(await readFile(join(dir, "a.txt"), "utf8")).toBe("first stash\n");
+  expect((await git(dir, ["rev-parse", "--verify", "--quiet", "refs/stash"])).code).not.toBe(0);
+  await expect(checkStash(runner, firstStash)).rejects.toThrow(RefChangedError);
 });

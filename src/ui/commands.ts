@@ -3,6 +3,7 @@ import type { RebaseTarget } from "../git/rebase.ts";
 import type { BranchTarget } from "../git/ref-operations.ts";
 import { type RemoteBranch, resolveRemoteBranch } from "../git/remote-branches.ts";
 import {
+  checkStash,
   type GitOperation,
   operationPreview,
   RefChangedError,
@@ -40,6 +41,30 @@ import { DIALOG } from "./theme.ts";
 import type { WorkspacesBox } from "./workspaces.ts";
 
 type GraphBranchTarget = { reference: string; expected: string; protectDefault: boolean };
+
+const STASH_DIALOG = {
+  apply: {
+    title: "Apply stash",
+    lines: ["Apply stash@{0} to the working tree?", "The stash entry will be kept."],
+    primary: "[Enter] Apply",
+    command: "stash",
+    kind: "stash-apply",
+  },
+  pop: {
+    title: "Pop stash",
+    lines: ["Pop stash@{0} into the working tree?", "Removes the stash entry if it applies cleanly."],
+    primary: "[Enter] Pop",
+    command: "stash-pop",
+    kind: "stash-pop",
+  },
+  drop: {
+    title: "Drop stash",
+    lines: ["Drop stash@{0}?", "The stashed changes will be permanently deleted."],
+    primary: "[Enter] Drop",
+    command: "stash",
+    kind: "stash-drop",
+  },
+} as const;
 
 const QUICK: Record<QuickAction, CommandId> = {
   fetch: "fetch",
@@ -333,6 +358,37 @@ export class Commands implements CommandHandler, CommandHost {
           cx,
         );
       },
+    });
+  }
+
+  editGraphStash(action: "apply" | "pop" | "drop", commit: string, cx: Context): void {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git) return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    const dialog = STASH_DIALOG[action];
+    cx.spawn(async (cx) => {
+      try {
+        await checkStash(git, commit);
+        if (!stillOpen()) return;
+        overlay.open({
+          kind: "confirm",
+          title: dialog.title,
+          lines: [...dialog.lines],
+          primary: dialog.primary,
+          onConfirm: (cx) => {
+            if (current()) this.run(dialog.command, { kind: dialog.kind, expected: commit }, cx);
+          },
+        });
+      } catch (error) {
+        if (!stillOpen()) return;
+        if (error instanceof RefChangedError) this.services.refresh("history", cx);
+        this.fail(dialog.title, errorMessage(error), cx);
+      }
+      cx.notify();
     });
   }
 
