@@ -10,6 +10,7 @@ import {
 } from "gpui-kit";
 import {
   type Commit,
+  type CommitRef,
   filteredCommitIndices,
   HISTORY_PAGE_SIZE,
   type HistoryCursor,
@@ -24,7 +25,7 @@ import { showResult } from "./commands/result.ts";
 import { Inspect, workingChanges } from "./graph/inspect.ts";
 import { curveLanes, glyphLanes, type LaneViewport } from "./graph/lanes.ts";
 import { buildLayout, type LayoutRow, layoutWidth, ROW_HEIGHT } from "./graph/layout.ts";
-import { commitDetail, commitRefList, commitTitle, graphViewWidth } from "./graph/rows.ts";
+import { type CommitRefAction, commitDetail, commitRefList, commitTitle, graphViewWidth } from "./graph/rows.ts";
 import {
   type BodySize,
   type GraphAction,
@@ -858,15 +859,26 @@ export class GraphTab implements TabView {
       placement: "commit-list",
       render: (look) =>
         commitRefList(look, commit.refs, (action, ref, cx) => {
-          if (context !== this.services.context()) return;
-          const commands = this.services.commands();
-          if (ref.kind === "remote") commands.editGraphRemote(action, ref.name, commit.sha, cx);
-          else if (action === "checkout") return;
-          else if (ref.kind === "tag") commands.editGraphTag(action, ref.name, commit.sha, cx);
-          else commands.editGraphBranch(action, ref.name, commit.sha, cx);
+          if (context === this.services.context()) this.runCommitRefAction(action, ref, commit.sha, cx);
         }),
     });
     cx.notify();
+  }
+
+  private runCommitRefAction(action: CommitRefAction, ref: CommitRef, sha: string, cx: Context): void {
+    const commands = this.services.commands();
+    if (ref.kind === "remote") {
+      if (action === "checkout" || action === "rename" || action === "delete")
+        commands.editGraphRemote(action, ref.name, sha, cx);
+      return;
+    }
+    if (ref.kind === "stash") {
+      if (action === "apply" || action === "pop" || action === "drop") commands.editGraphStash(action, sha, cx);
+      return;
+    }
+    if (action !== "rename" && action !== "delete") return;
+    if (ref.kind === "tag") commands.editGraphTag(action, ref.name, sha, cx);
+    else if (ref.kind === "local") commands.editGraphBranch(action, ref.name, sha, cx);
   }
 
   private clickRow(row: number, cx: Context): void {

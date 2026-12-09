@@ -16,7 +16,9 @@ export type GitOperation =
   | { kind: "add-remote"; name: string; url: string }
   | { kind: "remove-remote"; name: string }
   | { kind: "stash" }
-  | { kind: "stash-pop" }
+  | { kind: "stash-apply"; expected: string }
+  | { kind: "stash-pop"; expected?: string }
+  | { kind: "stash-drop"; expected: string }
   | { kind: "create-branch"; name: string; commit: string }
   | { kind: "rename-branch"; reference: string; name: string; expected: string; protectDefault?: boolean }
   | {
@@ -45,7 +47,9 @@ const FIXED: Partial<Record<GitOperation["kind"], string[]>> = {
   fetch: ["fetch", "--all", "--prune"],
   pull: ["pull", "--ff-only"],
   stash: ["stash", "push", "--include-untracked"],
+  "stash-apply": ["stash", "apply", "stash@{0}"],
   "stash-pop": ["stash", "pop"],
+  "stash-drop": ["stash", "drop", "stash@{0}"],
 };
 
 function refArgs(operation: GitOperation): string[] | null {
@@ -252,10 +256,19 @@ async function guardPush(git: RunGit, operation: Extract<GitOperation, { kind: "
     throw new Error("The selected remote no longer exists. Try again.");
 }
 
+export async function checkStash(git: RunGit, expected: string): Promise<void> {
+  const current = await read(git, ["rev-parse", "--verify", "--quiet", "refs/stash"]);
+  if (!current) throw new RefChangedError("This stash no longer exists.");
+  if (current !== expected)
+    throw new RefChangedError("Stash changed since the graph was loaded. Refresh and try again.");
+}
+
 async function guard(git: RunGit, operation: GitOperation): Promise<void> {
   if (operation.kind === "discard-tracked" && (await read(git, ["rev-parse", "HEAD"])) !== operation.head)
     throw new Error("Discard stopped because HEAD changed. Refresh and try again.");
   if (operation.kind === "push") await guardPush(git, operation);
+  if (operation.kind === "stash-apply" || operation.kind === "stash-drop") await checkStash(git, operation.expected);
+  if (operation.kind === "stash-pop" && operation.expected !== undefined) await checkStash(git, operation.expected);
   if (
     operation.kind === "reset" &&
     ((await read(git, ["symbolic-ref", "--quiet", "--short", "HEAD"])) !== operation.branch ||

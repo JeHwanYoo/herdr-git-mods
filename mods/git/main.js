@@ -1,4 +1,4 @@
-// Herdr Git Mods v0.6.3
+// Herdr Git Mods v0.6.4
 
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
@@ -3789,6 +3789,8 @@ var REF_PREFIXES = [
   ["refs/tags/", "tag"]
 ];
 function parseRef(value) {
+  if (value === "refs/stash")
+    return { name: "stash", kind: "stash" };
   for (const [prefix, kind] of REF_PREFIXES) {
     if (!value.startsWith(prefix))
       continue;
@@ -5040,7 +5042,9 @@ var FIXED = {
   fetch: ["fetch", "--all", "--prune"],
   pull: ["pull", "--ff-only"],
   stash: ["stash", "push", "--include-untracked"],
-  "stash-pop": ["stash", "pop"]
+  "stash-apply": ["stash", "apply", "stash@{0}"],
+  "stash-pop": ["stash", "pop"],
+  "stash-drop": ["stash", "drop", "stash@{0}"]
 };
 function refArgs(operation) {
   switch (operation.kind) {
@@ -5244,11 +5248,22 @@ async function guardPush(git, operation) {
   if (!(await remoteNames(git)).includes(operation.remote))
     throw new Error("The selected remote no longer exists. Try again.");
 }
+async function checkStash(git, expected) {
+  const current = await read(git, ["rev-parse", "--verify", "--quiet", "refs/stash"]);
+  if (!current)
+    throw new RefChangedError("This stash no longer exists.");
+  if (current !== expected)
+    throw new RefChangedError("Stash changed since the graph was loaded. Refresh and try again.");
+}
 async function guard(git, operation) {
   if (operation.kind === "discard-tracked" && await read(git, ["rev-parse", "HEAD"]) !== operation.head)
     throw new Error("Discard stopped because HEAD changed. Refresh and try again.");
   if (operation.kind === "push")
     await guardPush(git, operation);
+  if (operation.kind === "stash-apply" || operation.kind === "stash-drop")
+    await checkStash(git, operation.expected);
+  if (operation.kind === "stash-pop" && operation.expected !== undefined)
+    await checkStash(git, operation.expected);
   if (operation.kind === "reset" && (await read(git, ["symbolic-ref", "--quiet", "--short", "HEAD"]) !== operation.branch || await read(git, ["rev-parse", "--verify", "HEAD"]) !== operation.head))
     throw new Error("Reset stopped because the current branch or HEAD changed. Refresh and try again.");
   await branchGuard(git, operation);
@@ -6133,7 +6148,7 @@ import { Button as Button3, h_flex as h_flex12, v_flex as v_flex12 } from "gpui-
 import { div as div13 } from "gpui-kit";
 
 // src/version.ts
-var VERSION = "0.6.3";
+var VERSION = "0.6.4";
 var BUNDLE_ASSET = "main.js";
 var BUNDLE_LIMIT = 1024 * 1024;
 function bundleHeader(version) {
@@ -7833,6 +7848,29 @@ class ModUpdate {
 }
 
 // src/ui/commands.ts
+var STASH_DIALOG = {
+  apply: {
+    title: "Apply stash",
+    lines: ["Apply stash@{0} to the working tree?", "The stash entry will be kept."],
+    primary: "[Enter] Apply",
+    command: "stash",
+    kind: "stash-apply"
+  },
+  pop: {
+    title: "Pop stash",
+    lines: ["Pop stash@{0} into the working tree?", "Removes the stash entry if it applies cleanly."],
+    primary: "[Enter] Pop",
+    command: "stash-pop",
+    kind: "stash-pop"
+  },
+  drop: {
+    title: "Drop stash",
+    lines: ["Drop stash@{0}?", "The stashed changes will be permanently deleted."],
+    primary: "[Enter] Drop",
+    command: "stash",
+    kind: "stash-drop"
+  }
+};
 var QUICK = {
   fetch: "fetch",
   pull: "pull",
@@ -8115,6 +8153,41 @@ class Commands {
           kind: checkout ? "checkout-remote" : "delete-remote-branch"
         }, cx);
       }
+    });
+  }
+  editGraphStash(action, commit, cx) {
+    const { overlay } = this.services;
+    const git = this.services.git();
+    if (!git)
+      return;
+    const context = this.services.context();
+    const opened = overlay.current();
+    const current = () => context === this.services.context();
+    const stillOpen = () => current() && opened === overlay.current();
+    const dialog = STASH_DIALOG[action];
+    cx.spawn(async (cx) => {
+      try {
+        await checkStash(git, commit);
+        if (!stillOpen())
+          return;
+        overlay.open({
+          kind: "confirm",
+          title: dialog.title,
+          lines: [...dialog.lines],
+          primary: dialog.primary,
+          onConfirm: (cx) => {
+            if (current())
+              this.run(dialog.command, { kind: dialog.kind, expected: commit }, cx);
+          }
+        });
+      } catch (error) {
+        if (!stillOpen())
+          return;
+        if (error instanceof RefChangedError)
+          this.services.refresh("history", cx);
+        this.fail(dialog.title, errorMessage2(error), cx);
+      }
+      cx.notify();
     });
   }
   editGraphTag(action, name, commit, cx) {
@@ -10280,6 +10353,7 @@ var REF_ACTIONS = {
   local: ["rename", "delete"],
   tag: ["rename", "delete"],
   remote: ["checkout", "rename", "delete"],
+  stash: ["apply", "pop", "drop"],
   head: [],
   "remote-head": [],
   other: []
@@ -10294,6 +10368,7 @@ function badgeStyle(kind, t) {
     remote: { icon: "remote", bg: t.badgeRemote, border: t.badgeRemoteBorder, color: t.info },
     "remote-head": { icon: "remote", bg: t.badgeRemoteHead, border: t.badgeRemoteHeadBorder, color: t.azure },
     tag: { icon: "tag", bg: t.badgeTag, border: t.badgeTagBorder, color: t.warning },
+    stash: { symbol: "◆", bg: t.badgeOther, border: t.badgeOtherBorder, color: t.accentText },
     other: { symbol: "◆", bg: t.badgeOther, border: t.badgeOtherBorder, color: t.accentText }
   };
   return styles[kind];
@@ -10323,7 +10398,7 @@ function badgeSpans(references, width, t) {
 function commitRefList(look, references, edit) {
   return v_flex20().id("git-graph-ref-list").min_w(0).min_h(0).flex_1().gap(4).overflow_y_scroll().whitespace_nowrap().children(references.map((reference, index) => {
     const available = REF_ACTIONS[reference.kind];
-    return h_flex19().flex_none().min_w(0).gap(6).items_center().child(h_flex19().id(`git-graph-ref-name-${index}`).flex_1().min_w(0).overflow_x_scroll().children(spanElements(look, [badgeSpan(reference, look.t)]))).children(available.map((action) => Button5.new(`git-graph-ref-${action}-${index}`).flex_none().px(6).text_color(action === "delete" ? look.t.error : look.t.accentText).hover((style) => style.bg(look.t.hover)).child(action.charAt(0).toUpperCase() + action.slice(1)).on_click((_, cx) => {
+    return h_flex19().flex_none().min_w(0).gap(6).items_center().child(h_flex19().id(`git-graph-ref-name-${index}`).flex_1().min_w(0).overflow_x_scroll().children(spanElements(look, [badgeSpan(reference, look.t)]))).children(available.map((action) => Button5.new(`git-graph-ref-${action}-${index}`).flex_none().px(6).text_color(action === "delete" || action === "drop" ? look.t.error : look.t.accentText).hover((style) => style.bg(look.t.hover)).child(action.charAt(0).toUpperCase() + action.slice(1)).on_click((_, cx) => {
       cx.stop_propagation();
       edit(action, reference, cx);
     })));
@@ -11111,20 +11186,30 @@ class GraphTab {
       dismissOnClick: true,
       placement: "commit-list",
       render: (look) => commitRefList(look, commit.refs, (action, ref, cx) => {
-        if (context !== this.services.context())
-          return;
-        const commands = this.services.commands();
-        if (ref.kind === "remote")
-          commands.editGraphRemote(action, ref.name, commit.sha, cx);
-        else if (action === "checkout")
-          return;
-        else if (ref.kind === "tag")
-          commands.editGraphTag(action, ref.name, commit.sha, cx);
-        else
-          commands.editGraphBranch(action, ref.name, commit.sha, cx);
+        if (context === this.services.context())
+          this.runCommitRefAction(action, ref, commit.sha, cx);
       })
     });
     cx.notify();
+  }
+  runCommitRefAction(action, ref, sha, cx) {
+    const commands = this.services.commands();
+    if (ref.kind === "remote") {
+      if (action === "checkout" || action === "rename" || action === "delete")
+        commands.editGraphRemote(action, ref.name, sha, cx);
+      return;
+    }
+    if (ref.kind === "stash") {
+      if (action === "apply" || action === "pop" || action === "drop")
+        commands.editGraphStash(action, sha, cx);
+      return;
+    }
+    if (action !== "rename" && action !== "delete")
+      return;
+    if (ref.kind === "tag")
+      commands.editGraphTag(action, ref.name, sha, cx);
+    else if (ref.kind === "local")
+      commands.editGraphBranch(action, ref.name, sha, cx);
   }
   clickRow(row, cx) {
     this.inspect.focus = null;

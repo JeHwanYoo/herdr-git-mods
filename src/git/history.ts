@@ -2,7 +2,7 @@ import type { ChangeKind, RunGit } from "./repository.ts";
 
 export const HISTORY_PAGE_SIZE = 100;
 
-export type CommitRefKind = "head" | "local" | "remote" | "remote-head" | "tag" | "other";
+export type CommitRefKind = "head" | "local" | "remote" | "remote-head" | "tag" | "stash" | "other";
 
 export interface CommitRef {
   name: string;
@@ -187,6 +187,7 @@ const REF_PREFIXES: readonly [string, CommitRefKind][] = [
 ];
 
 function parseRef(value: string): CommitRef {
+  if (value === "refs/stash") return { name: "stash", kind: "stash" };
   for (const [prefix, kind] of REF_PREFIXES) {
     if (!value.startsWith(prefix)) continue;
     const name = value.slice(prefix.length);

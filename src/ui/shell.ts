@@ -63,6 +63,7 @@ export interface CommandHandler {
   openPalette(cx: Context): void;
   shortcut(shortcut: AppShortcut, cx: Context): boolean;
   editGraphRemote(action: "checkout" | "rename" | "delete", name: string, commit: string, cx: Context): void;
+  editGraphStash(action: "apply" | "pop" | "drop", commit: string, cx: Context): void;
   editGraphTag(action: "rename" | "delete", name: string, commit: string, cx: Context): void;
   editGraphBranch(action: "rename" | "delete", name: string, commit: string, cx: Context): void;
   release(): void;

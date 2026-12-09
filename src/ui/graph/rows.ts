@@ -14,10 +14,13 @@ const REF_ACTIONS = {
   local: ["rename", "delete"],
   tag: ["rename", "delete"],
   remote: ["checkout", "rename", "delete"],
+  stash: ["apply", "pop", "drop"],
   head: [],
   "remote-head": [],
   other: [],
 } as const;
+
+export type CommitRefAction = (typeof REF_ACTIONS)[CommitRefKind][number];
 
 export function graphViewWidth(width: number): number {
   return Math.min(Math.max(Math.floor((width * 2) / 5), MIN_GRAPH_WIDTH), Math.max(0, width - 1));
@@ -33,6 +36,7 @@ function badgeStyle(
     remote: { icon: "remote", bg: t.badgeRemote, border: t.badgeRemoteBorder, color: t.info },
     "remote-head": { icon: "remote", bg: t.badgeRemoteHead, border: t.badgeRemoteHeadBorder, color: t.azure },
     tag: { icon: "tag", bg: t.badgeTag, border: t.badgeTagBorder, color: t.warning },
+    stash: { symbol: "◆", bg: t.badgeOther, border: t.badgeOtherBorder, color: t.accentText },
     other: { symbol: "◆", bg: t.badgeOther, border: t.badgeOtherBorder, color: t.accentText },
   };
   return styles[kind];
@@ -65,7 +69,7 @@ function badgeSpans(references: readonly CommitRef[], width: number, t: Palette)
 export function commitRefList(
   look: Look,
   references: readonly CommitRef[],
-  edit: (action: "checkout" | "rename" | "delete", reference: CommitRef, cx: Context) => void,
+  edit: (action: CommitRefAction, reference: CommitRef, cx: Context) => void,
 ): Element {
   return v_flex()
     .id("git-graph-ref-list")
@@ -96,7 +100,7 @@ export function commitRefList(
               Button.new(`git-graph-ref-${action}-${index}`)
                 .flex_none()
                 .px(6)
-                .text_color(action === "delete" ? look.t.error : look.t.accentText)
+                .text_color(action === "delete" || action === "drop" ? look.t.error : look.t.accentText)
                 .hover((style) => style.bg(look.t.hover))
                 .child(action.charAt(0).toUpperCase() + action.slice(1))
                 .on_click((_, cx) => {
