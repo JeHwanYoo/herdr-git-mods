@@ -21,7 +21,7 @@ import { openLineHistory } from "./explorer/line-history.ts";
 import type { PickerRow } from "./overlay.ts";
 import type { AppShortcut, BodySize, RefreshScope, Services, TabStatus, TabView } from "./shell.ts";
 import { cols, DIALOG, GLYPH, type Look, rows } from "./theme.ts";
-import { type ActionCell, box, isChord } from "./widgets.ts";
+import { type ActionCell, box, isChord, SplitPanes } from "./widgets.ts";
 import type { WorkspacesBox } from "./workspaces.ts";
 
 type Focus = "files" | "diff";
@@ -32,25 +32,13 @@ interface FocusedBlame {
   error: string | null;
 }
 
-const SPLIT_SCALE = 1000;
 const MIN_FILES = 20;
 const MIN_DIFF = 24;
+const MIN_PANE_ROWS = 4;
 const HOVER_BLAME_MS = 100;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function changesPaneWidths(total: number, splits: [number, number]): [number, number, number] {
-  if (total < MIN_FILES + MIN_DIFF * 2) {
-    const files = Math.floor(total / 5);
-    const before = Math.floor((total * 2) / 5);
-    return [files, before, total - files - before];
-  }
-  const scaled = (split: number) => Math.floor((total * split) / SPLIT_SCALE);
-  const first = Math.max(MIN_FILES, Math.min(scaled(splits[0]), total - MIN_DIFF * 2));
-  const second = Math.max(first + MIN_DIFF, Math.min(scaled(splits[1]), total - MIN_DIFF));
-  return [first, second - first, total - second];
 }
 
 function filterTree(all: TreeRow[], changes: readonly WorkingChange[], query: string): TreeRow[] {
@@ -103,9 +91,9 @@ export class ChangesTab implements TabView {
   private blameLoading = false;
   private blameRequest = 0;
   private hoverRequest = 0;
-  private splits: [number, number] = [200, 600];
-  private divider: 0 | 1 | null = null;
-  private hoveredDivider: 0 | 1 | null = null;
+  private readonly wideSplits = new SplitPanes([200, 600]);
+  private readonly leftSplits = new SplitPanes([500]);
+  private readonly narrowSplits = new SplitPanes([180, 340, 670]);
   private size: BodySize = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   private hints = false;
   private stagingOwner: string | null = null;
@@ -679,64 +667,6 @@ export class ChangesTab implements TabView {
     cx.notify();
   }
 
-  private resize(column: number): void {
-    const divider = this.divider;
-    const total = this.size.cols;
-    if (divider === null || total < MIN_FILES + MIN_DIFF * 2) return;
-    const [first, second] = changesPaneWidths(total, this.splits);
-    const edge = first + second;
-    const pointer = Math.max(0, Math.min(column, total));
-    const target =
-      divider === 0
-        ? Math.max(MIN_FILES, Math.min(pointer, edge - MIN_DIFF))
-        : Math.max(first + MIN_DIFF, Math.min(pointer, total - MIN_DIFF));
-    this.splits[divider] = Math.floor((target * SPLIT_SCALE) / total);
-  }
-
-  private dividerElement(look: Look, index: 0 | 1, boundary: number): Element {
-    const { t } = look;
-    const shown = this.divider === index || this.hoveredDivider === index;
-    return div()
-      .id(`git-changes-divider-${index}`)
-      .absolute()
-      .top(0)
-      .bottom(0)
-      .left(cols(look, boundary - 1))
-      .w(cols(look, 3))
-      .cursor_col_resize()
-      .on_hover((hovered, cx) => {
-        const next = hovered ? index : this.hoveredDivider === index ? null : this.hoveredDivider;
-        if (next === this.hoveredDivider) return;
-        this.hoveredDivider = next;
-        cx.notify();
-      })
-      .on_mouse_down("left", (_, cx) => {
-        cx.stop_propagation();
-        this.divider = index;
-        cx.notify();
-      })
-      .when(shown, (el) =>
-        el.child(
-          div()
-            .absolute()
-            .top(0)
-            .bottom(0)
-            .left(look.cell)
-            .w(look.cell)
-            .bg(t.accentSoft)
-            .child(
-              div()
-                .absolute()
-                .top(0)
-                .bottom(0)
-                .left(look.cell / 2 - 1)
-                .w(2)
-                .bg(t.accent),
-            ),
-        ),
-      );
-  }
-
   private selectionTitle(look: Look, side: ReviewSide): Element | null {
     const selection = this.diff.selection();
     const change = this.changes[this.selectedChange];
@@ -817,11 +747,14 @@ export class ChangesTab implements TabView {
 
   render(look: Look, size: BodySize, cx: Context): Element {
     this.size = size;
-    if (!size.wide) this.divider = null;
+    if (size.wide) this.narrowSplits.endDrag();
+    else {
+      this.wideSplits.endDrag();
+      this.leftSplits.endDrag();
+    }
     this.syncSelectionBlame(cx);
     const repository = this.services.repository();
     const filesBox = v_flex()
-      .flex_1()
       .min_h(0)
       .min_w(0)
       .on_key_down((event, cx) => this.filesKey(event, cx))
@@ -835,45 +768,51 @@ export class ChangesTab implements TabView {
           })
           .flex_1(),
       );
-    const left = v_flex()
-      .min_h(0)
-      .min_w(0)
-      .gap(6)
-      .child(filesBox)
-      .child(v_flex().flex_1().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1()));
+    const workspacesBox = v_flex().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1());
     const { before, after } = this.diffBoxes(look);
-    const root = (size.wide ? h_flex() : v_flex())
-      .id("git-changes")
-      .relative()
-      .size_full()
-      .min_h(0)
-      .min_w(0)
-      .gap(6)
-      .on_key_down((event, cx) => this.comparisonKey(event, cx))
-      .on_mouse_up("left", (_, cx) => {
-        this.divider = null;
-        this.diff.pointerUp(cx);
-        this.files.pointerUp(cx);
-      })
-      .on_mouse_move((event, cx) => {
-        if (this.divider === null) return;
-        this.resize(Math.round(event.local_position.x / look.screenCell));
-        cx.notify();
-      });
+    const minRowHeight = rows(look, MIN_PANE_ROWS);
+    const onPointerUp = (cx: Context) => {
+      this.leftSplits.endDrag();
+      this.diff.pointerUp(cx);
+      this.files.pointerUp(cx);
+    };
     if (!size.wide) {
-      const first = Math.floor((size.rows * 25) / 100);
-      const second = Math.floor((size.rows * 37) / 100);
-      return root
-        .child(left.h(rows(look, first)).flex_none())
-        .child(before.h(rows(look, second)).flex_none())
-        .child(after.flex_1());
+      return this.narrowSplits
+        .render(look, {
+          id: "git-changes",
+          axis: "vertical",
+          fallbackTotal: rows(look, size.rows),
+          onPointerUp,
+          panes: [
+            { element: filesBox, min: minRowHeight },
+            { element: workspacesBox, min: minRowHeight },
+            { element: before, min: minRowHeight },
+            { element: after, min: minRowHeight },
+          ],
+        })
+        .on_key_down((event, cx) => this.comparisonKey(event, cx));
     }
-    const [first, second] = changesPaneWidths(size.cols, this.splits);
-    return root
-      .child(left.w(cols(look, first)).h_full().flex_none())
-      .child(before.w(cols(look, second)).h_full().flex_none())
-      .child(after.flex_1().h_full())
-      .child(this.dividerElement(look, 0, first))
-      .child(this.dividerElement(look, 1, first + second));
+    const left = this.leftSplits.render(look, {
+      id: "git-changes-left",
+      axis: "vertical",
+      fallbackTotal: rows(look, size.rows),
+      panes: [
+        { element: filesBox, min: minRowHeight },
+        { element: workspacesBox, min: minRowHeight },
+      ],
+    });
+    return this.wideSplits
+      .render(look, {
+        id: "git-changes",
+        axis: "horizontal",
+        fallbackTotal: cols(look, size.cols),
+        onPointerUp,
+        panes: [
+          { element: left, min: cols(look, MIN_FILES) },
+          { element: before, min: cols(look, MIN_DIFF) },
+          { element: after, min: cols(look, MIN_DIFF) },
+        ],
+      })
+      .on_key_down((event, cx) => this.comparisonKey(event, cx));
   }
 }

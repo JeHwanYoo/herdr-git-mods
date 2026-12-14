@@ -654,3 +654,251 @@ export class ListViewport {
       .when(!!bar, (el) => el.child(bar ?? div()));
   }
 }
+
+export type SplitAxis = "horizontal" | "vertical";
+
+export interface SplitPane {
+  element: Element;
+  min: number;
+}
+
+export interface SplitOptions {
+  id: string;
+  axis: SplitAxis;
+  panes: readonly SplitPane[];
+  fallbackTotal: number;
+  onPointerUp?: (cx: Context) => void;
+}
+
+const SPLIT_SCALE = 1000;
+const SPLIT_GAP = 6;
+const SPLIT_HIT = 12;
+const RESET_DURATION_MS = 180;
+const RESET_TICK_MS = 16;
+
+function effectiveMins(mins: readonly number[], available: number): number[] {
+  const sum = mins.reduce((total, value) => total + value, 0);
+  if (sum <= available || sum <= 0) return [...mins];
+  return mins.map((value) => (value * available) / sum);
+}
+
+function splitBoundaries(available: number, splits: readonly number[], mins: readonly number[]): number[] {
+  const scaledMins = effectiveMins(mins, available);
+  const boundaries: number[] = [];
+  let remaining = scaledMins.reduce((total, value) => total + value, 0);
+  for (let index = 0; index < splits.length; index++) {
+    const currentMin = scaledMins[index] ?? 0;
+    remaining -= currentMin;
+    const low = (boundaries[index - 1] ?? 0) + currentMin;
+    const high = Math.max(low, available - remaining);
+    const raw = (available * (splits[index] ?? 0)) / SPLIT_SCALE;
+    boundaries.push(Math.max(low, Math.min(raw, high)));
+  }
+  return boundaries;
+}
+
+function dividerHighlight(look: Look, axis: SplitAxis, barOffset: number): Element {
+  const { t } = look;
+  if (axis === "horizontal")
+    return div()
+      .absolute()
+      .top(0)
+      .bottom(0)
+      .left(barOffset)
+      .w(SPLIT_GAP)
+      .bg(t.accentSoft)
+      .child(
+        div()
+          .absolute()
+          .top(0)
+          .bottom(0)
+          .left(SPLIT_GAP / 2 - 1)
+          .w(2)
+          .bg(t.accent),
+      );
+  return div()
+    .absolute()
+    .left(0)
+    .right(0)
+    .top(barOffset)
+    .h(SPLIT_GAP)
+    .bg(t.accentSoft)
+    .child(
+      div()
+        .absolute()
+        .left(0)
+        .right(0)
+        .top(SPLIT_GAP / 2 - 1)
+        .h(2)
+        .bg(t.accent),
+    );
+}
+
+function sizePane(pane: Element, axis: SplitAxis, size: number, last: boolean): Element {
+  if (axis === "horizontal") return last ? pane.flex_1().h_full().min_w(0) : pane.w(size).h_full().flex_none().min_w(0);
+  return last ? pane.flex_1().w_full().min_h(0) : pane.h(size).w_full().flex_none().min_h(0);
+}
+
+export class SplitPanes {
+  private readonly defaults: readonly number[];
+  private readonly splits: number[];
+  private dragging: number | null = null;
+  private hovered: number | null = null;
+  private measured = 0;
+  private resetTimer: ReturnType<Context["timer"]["every"]> | null = null;
+
+  constructor(defaults: readonly number[]) {
+    this.defaults = [...defaults];
+    this.splits = [...defaults];
+  }
+
+  endDrag(): void {
+    this.dragging = null;
+  }
+
+  private stopReset(): void {
+    this.resetTimer?.cancel();
+    this.resetTimer = null;
+  }
+
+  private animateReset(cx: Context): void {
+    this.stopReset();
+    const start = [...this.splits];
+    if (start.every((value, index) => value === this.defaults[index])) return;
+    const startedAt = Date.now();
+    this.resetTimer = cx.timer.every(RESET_TICK_MS, (tick) => {
+      const progress = Math.min(1, (Date.now() - startedAt) / RESET_DURATION_MS);
+      const eased = 1 - (1 - progress) ** 3;
+      for (let index = 0; index < this.splits.length; index++) {
+        const from = start[index] ?? 0;
+        const to = this.defaults[index] ?? from;
+        this.splits[index] = progress >= 1 ? to : Math.round(from + (to - from) * eased);
+      }
+      if (progress >= 1) this.stopReset();
+      tick.notify();
+    });
+  }
+
+  private scale(look: Look, axis: SplitAxis): number {
+    return axis === "horizontal" ? look.cell / look.screenCell : look.row / look.screenRow;
+  }
+
+  private logicalTotal(look: Look, axis: SplitAxis, fallbackTotal: number): number {
+    return this.measured > 0 ? this.measured * this.scale(look, axis) : fallbackTotal;
+  }
+
+  paneSizes(look: Look, axis: SplitAxis, fallbackTotal: number, mins: readonly number[]): number[] {
+    const gapTotal = Math.max(0, mins.length - 1) * SPLIT_GAP;
+    const available = Math.max(0, this.logicalTotal(look, axis, fallbackTotal) - gapTotal);
+    const boundaries = splitBoundaries(available, this.splits, mins);
+    const sizes: number[] = [];
+    let prev = 0;
+    for (const boundary of boundaries) {
+      const edge = Math.round(boundary);
+      sizes.push(Math.max(0, edge - prev));
+      prev = edge;
+    }
+    sizes.push(Math.max(0, Math.round(available) - prev));
+    return sizes;
+  }
+
+  private drag(
+    pointerScreen: number,
+    look: Look,
+    axis: SplitAxis,
+    fallbackTotal: number,
+    mins: readonly number[],
+  ): void {
+    const index = this.dragging;
+    if (index === null) return;
+    const available = Math.max(
+      0,
+      this.logicalTotal(look, axis, fallbackTotal) - Math.max(0, mins.length - 1) * SPLIT_GAP,
+    );
+    if (available <= 0) return;
+    const scaledMins = effectiveMins(mins, available);
+    const boundaries = splitBoundaries(available, this.splits, mins);
+    const pointer = pointerScreen * this.scale(look, axis) - index * SPLIT_GAP - SPLIT_GAP / 2;
+    const low = (boundaries[index - 1] ?? 0) + (scaledMins[index] ?? 0);
+    const high = Math.max(low, (boundaries[index + 1] ?? available) - (scaledMins[index + 1] ?? 0));
+    const target = Math.max(low, Math.min(pointer, high));
+    this.splits[index] = Math.round((target * SPLIT_SCALE) / available);
+  }
+
+  private divider(look: Look, id: string, axis: SplitAxis, index: number, gapStart: number): Element {
+    const shown = this.dragging === index || this.hovered === index;
+    const offset = Math.max(0, gapStart - (SPLIT_HIT - SPLIT_GAP) / 2);
+    const barOffset = gapStart - offset;
+    const base = div()
+      .id(`${id}-divider-${index}`)
+      .absolute()
+      .on_hover((hovered, cx) => {
+        const next = hovered ? index : this.hovered === index ? null : this.hovered;
+        if (next === this.hovered) return;
+        this.hovered = next;
+        cx.notify();
+      })
+      .on_mouse_down("left", (event, cx) => {
+        cx.stop_propagation();
+        if (event.click_count >= 2) {
+          this.dragging = null;
+          this.animateReset(cx);
+          cx.notify();
+          return;
+        }
+        this.stopReset();
+        this.dragging = index;
+        cx.notify();
+      })
+      .when(shown, (el) => el.child(dividerHighlight(look, axis, barOffset)));
+    if (axis === "horizontal") return base.top(0).bottom(0).left(offset).w(SPLIT_HIT).cursor_col_resize();
+    return base.left(0).right(0).top(offset).h(SPLIT_HIT).cursor_row_resize();
+  }
+
+  render(look: Look, options: SplitOptions): Element {
+    const { id, axis, panes, fallbackTotal, onPointerUp } = options;
+    const mins = panes.map((pane) => pane.min);
+    const sizes = this.paneSizes(look, axis, fallbackTotal, mins);
+    const container = (axis === "horizontal" ? h_flex() : v_flex())
+      .id(id)
+      .relative()
+      .size_full()
+      .min_h(0)
+      .min_w(0)
+      .gap(SPLIT_GAP)
+      .when(axis === "horizontal", (el) => el.items_stretch())
+      .on_size_change((size, cx) => {
+        const next = axis === "horizontal" ? size.width : size.height;
+        if (next === this.measured) return;
+        this.measured = next;
+        cx.notify();
+      })
+      .on_mouse_up("left", (_, cx) => {
+        if (this.dragging !== null) {
+          this.dragging = null;
+          cx.notify();
+        }
+        onPointerUp?.(cx);
+      })
+      .on_mouse_move((event, cx) => {
+        if (this.dragging === null) return;
+        if (event.pressed_button !== "left") {
+          this.dragging = null;
+          cx.notify();
+          return;
+        }
+        cx.stop_propagation();
+        const pointer = axis === "horizontal" ? event.local_position.x : event.local_position.y;
+        this.drag(pointer, look, axis, fallbackTotal, mins);
+        cx.notify();
+      });
+    for (const [index, pane] of panes.entries())
+      container.child(sizePane(pane.element, axis, sizes[index] ?? 0, index === panes.length - 1));
+    let boundary = 0;
+    for (let index = 0; index < panes.length - 1; index++) {
+      boundary += sizes[index] ?? 0;
+      container.child(this.divider(look, id, axis, index, boundary + index * SPLIT_GAP));
+    }
+    return container;
+  }
+}
