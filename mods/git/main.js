@@ -1,4 +1,4 @@
-// Herdr Git Mods v0.6.4
+// Herdr Git Mods v0.6.5
 
 // src/main.ts
 import { v_flex as v_flex25 } from "gpui-base";
@@ -1421,6 +1421,180 @@ class ListViewport {
       this.height = height;
       cx.notify();
     }).on_scroll_wheel((event, cx) => this.scrollWheel(event, look, options, cx)).child(list).when(!!bar, (el) => el.child(bar ?? div2()));
+  }
+}
+var SPLIT_SCALE = 1000;
+var SPLIT_GAP = 6;
+var SPLIT_HIT = 12;
+var RESET_DURATION_MS = 180;
+var RESET_TICK_MS = 16;
+function effectiveMins(mins, available) {
+  const sum = mins.reduce((total, value) => total + value, 0);
+  if (sum <= available || sum <= 0)
+    return [...mins];
+  return mins.map((value) => value * available / sum);
+}
+function splitBoundaries(available, splits, mins) {
+  const scaledMins = effectiveMins(mins, available);
+  const boundaries = [];
+  let remaining = scaledMins.reduce((total, value) => total + value, 0);
+  for (let index = 0;index < splits.length; index++) {
+    const currentMin = scaledMins[index] ?? 0;
+    remaining -= currentMin;
+    const low = (boundaries[index - 1] ?? 0) + currentMin;
+    const high = Math.max(low, available - remaining);
+    const raw = available * (splits[index] ?? 0) / SPLIT_SCALE;
+    boundaries.push(Math.max(low, Math.min(raw, high)));
+  }
+  return boundaries;
+}
+function dividerHighlight(look, axis, barOffset) {
+  const { t } = look;
+  if (axis === "horizontal")
+    return div2().absolute().top(0).bottom(0).left(barOffset).w(SPLIT_GAP).bg(t.accentSoft).child(div2().absolute().top(0).bottom(0).left(SPLIT_GAP / 2 - 1).w(2).bg(t.accent));
+  return div2().absolute().left(0).right(0).top(barOffset).h(SPLIT_GAP).bg(t.accentSoft).child(div2().absolute().left(0).right(0).top(SPLIT_GAP / 2 - 1).h(2).bg(t.accent));
+}
+function sizePane(pane, axis, size, last) {
+  if (axis === "horizontal")
+    return last ? pane.flex_1().h_full().min_w(0) : pane.w(size).h_full().flex_none().min_w(0);
+  return last ? pane.flex_1().w_full().min_h(0) : pane.h(size).w_full().flex_none().min_h(0);
+}
+
+class SplitPanes {
+  defaults;
+  splits;
+  dragging = null;
+  hovered = null;
+  measured = 0;
+  resetTimer = null;
+  constructor(defaults) {
+    this.defaults = [...defaults];
+    this.splits = [...defaults];
+  }
+  endDrag() {
+    this.dragging = null;
+  }
+  stopReset() {
+    this.resetTimer?.cancel();
+    this.resetTimer = null;
+  }
+  animateReset(cx) {
+    this.stopReset();
+    const start = [...this.splits];
+    if (start.every((value, index) => value === this.defaults[index]))
+      return;
+    const startedAt = Date.now();
+    this.resetTimer = cx.timer.every(RESET_TICK_MS, (tick) => {
+      const progress = Math.min(1, (Date.now() - startedAt) / RESET_DURATION_MS);
+      const eased = 1 - (1 - progress) ** 3;
+      for (let index = 0;index < this.splits.length; index++) {
+        const from = start[index] ?? 0;
+        const to = this.defaults[index] ?? from;
+        this.splits[index] = progress >= 1 ? to : Math.round(from + (to - from) * eased);
+      }
+      if (progress >= 1)
+        this.stopReset();
+      tick.notify();
+    });
+  }
+  scale(look, axis) {
+    return axis === "horizontal" ? look.cell / look.screenCell : look.row / look.screenRow;
+  }
+  logicalTotal(look, axis, fallbackTotal) {
+    return this.measured > 0 ? this.measured * this.scale(look, axis) : fallbackTotal;
+  }
+  paneSizes(look, axis, fallbackTotal, mins) {
+    const gapTotal = Math.max(0, mins.length - 1) * SPLIT_GAP;
+    const available = Math.max(0, this.logicalTotal(look, axis, fallbackTotal) - gapTotal);
+    const boundaries = splitBoundaries(available, this.splits, mins);
+    const sizes = [];
+    let prev = 0;
+    for (const boundary of boundaries) {
+      const edge = Math.round(boundary);
+      sizes.push(Math.max(0, edge - prev));
+      prev = edge;
+    }
+    sizes.push(Math.max(0, Math.round(available) - prev));
+    return sizes;
+  }
+  drag(pointerScreen, look, axis, fallbackTotal, mins) {
+    const index = this.dragging;
+    if (index === null)
+      return;
+    const available = Math.max(0, this.logicalTotal(look, axis, fallbackTotal) - Math.max(0, mins.length - 1) * SPLIT_GAP);
+    if (available <= 0)
+      return;
+    const scaledMins = effectiveMins(mins, available);
+    const boundaries = splitBoundaries(available, this.splits, mins);
+    const pointer = pointerScreen * this.scale(look, axis) - index * SPLIT_GAP - SPLIT_GAP / 2;
+    const low = (boundaries[index - 1] ?? 0) + (scaledMins[index] ?? 0);
+    const high = Math.max(low, (boundaries[index + 1] ?? available) - (scaledMins[index + 1] ?? 0));
+    const target = Math.max(low, Math.min(pointer, high));
+    this.splits[index] = Math.round(target * SPLIT_SCALE / available);
+  }
+  divider(look, id, axis, index, gapStart) {
+    const shown = this.dragging === index || this.hovered === index;
+    const offset = Math.max(0, gapStart - (SPLIT_HIT - SPLIT_GAP) / 2);
+    const barOffset = gapStart - offset;
+    const base = div2().id(`${id}-divider-${index}`).absolute().on_hover((hovered, cx) => {
+      const next = hovered ? index : this.hovered === index ? null : this.hovered;
+      if (next === this.hovered)
+        return;
+      this.hovered = next;
+      cx.notify();
+    }).on_mouse_down("left", (event, cx) => {
+      cx.stop_propagation();
+      if (event.click_count >= 2) {
+        this.dragging = null;
+        this.animateReset(cx);
+        cx.notify();
+        return;
+      }
+      this.stopReset();
+      this.dragging = index;
+      cx.notify();
+    }).when(shown, (el) => el.child(dividerHighlight(look, axis, barOffset)));
+    if (axis === "horizontal")
+      return base.top(0).bottom(0).left(offset).w(SPLIT_HIT).cursor_col_resize();
+    return base.left(0).right(0).top(offset).h(SPLIT_HIT).cursor_row_resize();
+  }
+  render(look, options) {
+    const { id, axis, panes, fallbackTotal, onPointerUp } = options;
+    const mins = panes.map((pane) => pane.min);
+    const sizes = this.paneSizes(look, axis, fallbackTotal, mins);
+    const container = (axis === "horizontal" ? h_flex() : v_flex()).id(id).relative().size_full().min_h(0).min_w(0).gap(SPLIT_GAP).when(axis === "horizontal", (el) => el.items_stretch()).on_size_change((size, cx) => {
+      const next = axis === "horizontal" ? size.width : size.height;
+      if (next === this.measured)
+        return;
+      this.measured = next;
+      cx.notify();
+    }).on_mouse_up("left", (_, cx) => {
+      if (this.dragging !== null) {
+        this.dragging = null;
+        cx.notify();
+      }
+      onPointerUp?.(cx);
+    }).on_mouse_move((event, cx) => {
+      if (this.dragging === null)
+        return;
+      if (event.pressed_button !== "left") {
+        this.dragging = null;
+        cx.notify();
+        return;
+      }
+      cx.stop_propagation();
+      const pointer = axis === "horizontal" ? event.local_position.x : event.local_position.y;
+      this.drag(pointer, look, axis, fallbackTotal, mins);
+      cx.notify();
+    });
+    for (const [index, pane] of panes.entries())
+      container.child(sizePane(pane.element, axis, sizes[index] ?? 0, index === panes.length - 1));
+    let boundary = 0;
+    for (let index = 0;index < panes.length - 1; index++) {
+      boundary += sizes[index] ?? 0;
+      container.child(this.divider(look, id, axis, index, boundary + index * SPLIT_GAP));
+    }
+    return container;
   }
 }
 
@@ -4142,23 +4316,12 @@ function openLineHistory(services, title, target, size, cx) {
 }
 
 // src/ui/changes.ts
-var SPLIT_SCALE = 1000;
 var MIN_FILES = 20;
 var MIN_DIFF = 24;
+var MIN_PANE_ROWS = 4;
 var HOVER_BLAME_MS = 100;
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
-}
-function changesPaneWidths(total, splits) {
-  if (total < MIN_FILES + MIN_DIFF * 2) {
-    const files = Math.floor(total / 5);
-    const before = Math.floor(total * 2 / 5);
-    return [files, before, total - files - before];
-  }
-  const scaled = (split) => Math.floor(total * split / SPLIT_SCALE);
-  const first = Math.max(MIN_FILES, Math.min(scaled(splits[0]), total - MIN_DIFF * 2));
-  const second = Math.max(first + MIN_DIFF, Math.min(scaled(splits[1]), total - MIN_DIFF));
-  return [first, second - first, total - second];
 }
 function filterTree(all, changes, query) {
   if (!query)
@@ -4215,9 +4378,9 @@ class ChangesTab {
   blameLoading = false;
   blameRequest = 0;
   hoverRequest = 0;
-  splits = [200, 600];
-  divider = null;
-  hoveredDivider = null;
+  wideSplits = new SplitPanes([200, 600]);
+  leftSplits = new SplitPanes([500]);
+  narrowSplits = new SplitPanes([180, 340, 670]);
   size = { width: 0, height: 0, cols: 0, rows: 0, wide: true };
   hints = false;
   stagingOwner = null;
@@ -4763,32 +4926,6 @@ ${paths.slice(0, 5).join(`
     this.selectComparison(choice, cx);
     cx.notify();
   }
-  resize(column) {
-    const divider = this.divider;
-    const total = this.size.cols;
-    if (divider === null || total < MIN_FILES + MIN_DIFF * 2)
-      return;
-    const [first, second] = changesPaneWidths(total, this.splits);
-    const edge = first + second;
-    const pointer = Math.max(0, Math.min(column, total));
-    const target = divider === 0 ? Math.max(MIN_FILES, Math.min(pointer, edge - MIN_DIFF)) : Math.max(first + MIN_DIFF, Math.min(pointer, total - MIN_DIFF));
-    this.splits[divider] = Math.floor(target * SPLIT_SCALE / total);
-  }
-  dividerElement(look, index, boundary) {
-    const { t } = look;
-    const shown = this.divider === index || this.hoveredDivider === index;
-    return div9().id(`git-changes-divider-${index}`).absolute().top(0).bottom(0).left(cols(look, boundary - 1)).w(cols(look, 3)).cursor_col_resize().on_hover((hovered, cx) => {
-      const next = hovered ? index : this.hoveredDivider === index ? null : this.hoveredDivider;
-      if (next === this.hoveredDivider)
-        return;
-      this.hoveredDivider = next;
-      cx.notify();
-    }).on_mouse_down("left", (_, cx) => {
-      cx.stop_propagation();
-      this.divider = index;
-      cx.notify();
-    }).when(shown, (el) => el.child(div9().absolute().top(0).bottom(0).left(look.cell).w(look.cell).bg(t.accentSoft).child(div9().absolute().top(0).bottom(0).left(look.cell / 2 - 1).w(2).bg(t.accent))));
-  }
   selectionTitle(look, side) {
     const selection = this.diff.selection();
     const change = this.changes[this.selectedChange];
@@ -4844,35 +4981,62 @@ ${paths.slice(0, 5).join(`
   }
   render(look, size, cx) {
     this.size = size;
-    if (!size.wide)
-      this.divider = null;
+    if (size.wide)
+      this.narrowSplits.endDrag();
+    else {
+      this.wideSplits.endDrag();
+      this.leftSplits.endDrag();
+    }
     this.syncSelectionBlame(cx);
     const repository = this.services.repository();
-    const filesBox = v_flex8().flex_1().min_h(0).min_w(0).on_key_down((event, cx) => this.filesKey(event, cx)).child(this.files.render(look, {
+    const filesBox = v_flex8().min_h(0).min_w(0).on_key_down((event, cx) => this.filesKey(event, cx)).child(this.files.render(look, {
       focused: this.focused === "files" && !this.workspaces.isFocused(),
       hints: this.hints,
       repository: !repository || repository.state === "ready",
       owner: this.services.busy() ? this.stagingOwner : null
     }).flex_1());
-    const left = v_flex8().min_h(0).min_w(0).gap(6).child(filesBox).child(v_flex8().flex_1().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1()));
+    const workspacesBox = v_flex8().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1());
     const { before, after } = this.diffBoxes(look);
-    const root = (size.wide ? h_flex8() : v_flex8()).id("git-changes").relative().size_full().min_h(0).min_w(0).gap(6).on_key_down((event, cx) => this.comparisonKey(event, cx)).on_mouse_up("left", (_, cx) => {
-      this.divider = null;
+    const minRowHeight = rows(look, MIN_PANE_ROWS);
+    const onPointerUp = (cx) => {
+      this.leftSplits.endDrag();
       this.diff.pointerUp(cx);
       this.files.pointerUp(cx);
-    }).on_mouse_move((event, cx) => {
-      if (this.divider === null)
-        return;
-      this.resize(Math.round(event.local_position.x / look.screenCell));
-      cx.notify();
-    });
+    };
     if (!size.wide) {
-      const first = Math.floor(size.rows * 25 / 100);
-      const second = Math.floor(size.rows * 37 / 100);
-      return root.child(left.h(rows(look, first)).flex_none()).child(before.h(rows(look, second)).flex_none()).child(after.flex_1());
+      return this.narrowSplits.render(look, {
+        id: "git-changes",
+        axis: "vertical",
+        fallbackTotal: rows(look, size.rows),
+        onPointerUp,
+        panes: [
+          { element: filesBox, min: minRowHeight },
+          { element: workspacesBox, min: minRowHeight },
+          { element: before, min: minRowHeight },
+          { element: after, min: minRowHeight }
+        ]
+      }).on_key_down((event, cx) => this.comparisonKey(event, cx));
     }
-    const [first, second] = changesPaneWidths(size.cols, this.splits);
-    return root.child(left.w(cols(look, first)).h_full().flex_none()).child(before.w(cols(look, second)).h_full().flex_none()).child(after.flex_1().h_full()).child(this.dividerElement(look, 0, first)).child(this.dividerElement(look, 1, first + second));
+    const left = this.leftSplits.render(look, {
+      id: "git-changes-left",
+      axis: "vertical",
+      fallbackTotal: rows(look, size.rows),
+      panes: [
+        { element: filesBox, min: minRowHeight },
+        { element: workspacesBox, min: minRowHeight }
+      ]
+    });
+    return this.wideSplits.render(look, {
+      id: "git-changes",
+      axis: "horizontal",
+      fallbackTotal: cols(look, size.cols),
+      onPointerUp,
+      panes: [
+        { element: left, min: cols(look, MIN_FILES) },
+        { element: before, min: cols(look, MIN_DIFF) },
+        { element: after, min: cols(look, MIN_DIFF) }
+      ]
+    }).on_key_down((event, cx) => this.comparisonKey(event, cx));
   }
 }
 
@@ -6148,7 +6312,7 @@ import { Button as Button3, h_flex as h_flex12, v_flex as v_flex12 } from "gpui-
 import { div as div13 } from "gpui-kit";
 
 // src/version.ts
-var VERSION = "0.6.4";
+var VERSION = "0.6.5";
 var BUNDLE_ASSET = "main.js";
 var BUNDLE_LIMIT = 1024 * 1024;
 function bundleHeader(version) {
@@ -8824,6 +8988,9 @@ function pathStatuses(files) {
 // src/ui/explorer.ts
 var SEARCH_DEBOUNCE_MS = 120;
 var LIST_HORIZONTAL_STEP = 1;
+var MIN_LEFT_COLS = 20;
+var MIN_PREVIEW_COLS = 28;
+var MIN_PANE_ROWS2 = 4;
 function emptyFilter() {
   return { results: [], cursor: 0, scroll: 0, height: 1, searching: false, error: null };
 }
@@ -8860,6 +9027,9 @@ class FilesTab {
   treeHandle;
   previewHandle;
   size = { width: 0, height: 0, cols: 120, rows: 40, wide: true };
+  wideSplits = new SplitPanes([350]);
+  leftSplits = new SplitPanes([500]);
+  narrowSplits = new SplitPanes([260, 500]);
   constructor(services, workspaces, cx) {
     this.services = services;
     this.workspaces = workspaces;
@@ -9585,12 +9755,50 @@ class FilesTab {
   }
   render(look, size, cx) {
     this.size = size;
+    if (size.wide)
+      this.narrowSplits.endDrag();
+    else {
+      this.wideSplits.endDrag();
+      this.leftSplits.endDrag();
+    }
     if (this.active && this.root !== this.repositoryRoot())
       this.requestFiles(cx);
     this.syncBlame(cx);
-    const left = v_flex17().flex_1().min_h(0).min_w(0).gap(6).child(v_flex17().flex_1().min_h(0).child(this.applied() ? this.resultsBox(look) : this.treeBox(look))).child(v_flex17().flex_1().min_h(0).child(this.workspaces.render(look).flex_1()));
+    const treePane = v_flex17().min_h(0).min_w(0).child(this.applied() ? this.resultsBox(look) : this.treeBox(look));
+    const workspacesPane = v_flex17().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1());
     const preview = v_flex17().min_h(0).min_w(0).child(this.previewBox(look));
-    const panes = size.wide ? h_flex16().flex_1().min_h(0).gap(6).items_stretch().child(left.flex_none().w(`${35}%`)).child(preview.flex_1().h_full()) : v_flex17().flex_1().min_h(0).gap(6).child(left.h(`${50}%`).flex_none()).child(preview.flex_1());
+    const minRowHeight = rows(look, MIN_PANE_ROWS2);
+    const fallbackHeight = size.height > 0 ? Math.max(0, size.height * (look.row / look.screenRow) - (look.row + 8 + 6)) : rows(look, Math.max(0, size.rows - 2));
+    const panes = size.wide ? this.wideSplits.render(look, {
+      id: "git-files-panes",
+      axis: "horizontal",
+      fallbackTotal: cols(look, size.cols),
+      onPointerUp: () => this.leftSplits.endDrag(),
+      panes: [
+        {
+          element: this.leftSplits.render(look, {
+            id: "git-files-left",
+            axis: "vertical",
+            fallbackTotal: fallbackHeight,
+            panes: [
+              { element: treePane, min: minRowHeight },
+              { element: workspacesPane, min: minRowHeight }
+            ]
+          }),
+          min: cols(look, MIN_LEFT_COLS)
+        },
+        { element: preview, min: cols(look, MIN_PREVIEW_COLS) }
+      ]
+    }).flex_1() : this.narrowSplits.render(look, {
+      id: "git-files-panes",
+      axis: "vertical",
+      fallbackTotal: fallbackHeight,
+      panes: [
+        { element: treePane, min: minRowHeight },
+        { element: workspacesPane, min: minRowHeight },
+        { element: preview, min: minRowHeight }
+      ]
+    }).flex_1();
     return v_flex17().size_full().min_h(0).min_w(0).gap(6).child(div19().flex_none().on_key_down((event, cx) => this.filterInputKey(event, cx)).on_mouse_down("left", (_, cx) => {
       this.openFilter();
       cx.notify();
@@ -10467,10 +10675,9 @@ var GRAPH_ACTIONS = [
   { id: "copy-sha", label: "Copy SHA", shortcut: "h", icon: "copy" }
 ];
 var REVEAL_LIMIT = 1e4;
-var SPLIT_SCALE2 = 1000;
-var DEFAULT_SPLITS = [200, 600];
 var MIN_FILES_WIDTH = 20;
 var MIN_DIFF_WIDTH = 24;
+var MIN_PANE_ROWS3 = 5;
 var WIDE_LOWER = 90;
 function emptyState() {
   return {
@@ -10491,18 +10698,6 @@ function emptyState() {
 }
 function message2(error) {
   return error instanceof Error ? error.message : String(error);
-}
-function paneWidths(total) {
-  if (total < MIN_FILES_WIDTH + MIN_DIFF_WIDTH * 2) {
-    const files = Math.floor(total / 5);
-    const before = Math.floor(total * 2 / 5);
-    return [files, before, total - files - before];
-  }
-  const scaled = (split) => Math.floor(total * split / SPLIT_SCALE2);
-  const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
-  const first = clamp(scaled(DEFAULT_SPLITS[0]), MIN_FILES_WIDTH, total - MIN_DIFF_WIDTH * 2);
-  const second = clamp(scaled(DEFAULT_SPLITS[1]), first + MIN_DIFF_WIDTH, total - MIN_DIFF_WIDTH);
-  return [first, second - first, total - second];
 }
 async function readPages(git, request, cursor, followHead) {
   let page = await readHistoryPage(git, request, cursor);
@@ -10542,6 +10737,9 @@ class GraphTab {
   graphWidth = 0;
   graphVisible = 0;
   wheel = 0;
+  verticalSplits = new SplitPanes([580]);
+  lowerPairSplits = new SplitPanes([200]);
+  lowerTripleSplits = new SplitPanes([200, 600]);
   constructor(services, cx, showGraph, workspaces) {
     this.services = services;
     this.showGraph = showGraph;
@@ -11256,30 +11454,82 @@ class GraphTab {
     const footer = this.footer(look);
     return footer ? element.child(footer) : element;
   }
+  splitFallbackHeight(look, size) {
+    if (size.height > 0)
+      return Math.max(0, size.height * (look.row / look.screenRow) - (look.row + 8 + 6));
+    return rows(look, Math.max(0, size.rows - 2));
+  }
   lower(look, size) {
     const preview = this.inspect.previewOpen();
     const onFocus = () => this.handle.focus();
-    const height = size.rows;
     if (size.cols < WIDE_LOWER) {
+      this.lowerPairSplits.endDrag();
+      this.lowerTripleSplits.endDrag();
       const pane = preview ? this.inspect.renderPreview(look, size, onFocus) : this.inspect.renderDetails(look, onFocus);
-      return h_flex20().h(rows(look, height)).flex_none().items_stretch().child(pane.flex_1());
+      return h_flex20().size_full().min_h(0).min_w(0).items_stretch().child(pane.flex_1());
     }
-    const [first, second, third] = paneWidths(size.cols);
-    const row = h_flex20().h(rows(look, height)).flex_none().gap(6).child(this.workspaces.render(look).w(cols(look, first)).flex_none().h_full());
-    if (!preview)
-      return row.child(this.inspect.renderDetails(look, onFocus).flex_1().h_full());
-    return row.child(this.inspect.renderDetails(look, onFocus).w(cols(look, second)).flex_none().h_full()).child(this.inspect.renderPreview(look, { cols: third, rows: height }, onFocus).flex_1().h_full());
+    const minFiles = cols(look, MIN_FILES_WIDTH);
+    const minDiff = cols(look, MIN_DIFF_WIDTH);
+    const fallbackWidth = cols(look, size.cols);
+    if (!preview) {
+      this.lowerTripleSplits.endDrag();
+      return this.lowerPairSplits.render(look, {
+        id: "git-graph-lower-pair",
+        axis: "horizontal",
+        fallbackTotal: fallbackWidth,
+        panes: [
+          { element: this.workspaces.render(look), min: minFiles },
+          { element: this.inspect.renderDetails(look, onFocus), min: minDiff }
+        ]
+      });
+    }
+    this.lowerPairSplits.endDrag();
+    const [, , thirdPx = 0] = this.lowerTripleSplits.paneSizes(look, "horizontal", fallbackWidth, [
+      minFiles,
+      minDiff,
+      minDiff
+    ]);
+    const thirdCols = Math.max(1, Math.floor(thirdPx / look.cell));
+    return this.lowerTripleSplits.render(look, {
+      id: "git-graph-lower-triple",
+      axis: "horizontal",
+      fallbackTotal: fallbackWidth,
+      panes: [
+        { element: this.workspaces.render(look), min: minFiles },
+        { element: this.inspect.renderDetails(look, onFocus), min: minDiff },
+        { element: this.inspect.renderPreview(look, { cols: thirdCols, rows: size.rows }, onFocus), min: minDiff }
+      ]
+    });
   }
   commitListRegion(look, size) {
-    return { top: look.row + 8 + 6, height: rows(look, this.commitListRows(size)) };
-  }
-  commitListRows(size) {
-    return Math.round(Math.max(0, size.rows - 2) * 58 / 100);
+    const min = rows(look, MIN_PANE_ROWS3);
+    const [height = 0] = this.verticalSplits.paneSizes(look, "vertical", this.splitFallbackHeight(look, size), [
+      min,
+      min
+    ]);
+    return { top: look.row + 8 + 6, height };
   }
   render(look, size) {
-    const available = Math.max(0, size.rows - 2);
-    const listRows = this.commitListRows(size);
-    return v_flex21().id("git-graph").size_full().min_h(0).min_w(0).gap(6).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx)).child(filterBar(look, { id: "git-graph-filter", input: this.filter, active: this.filtering })).child(this.commitsBox(look).h(rows(look, listRows)).flex_none()).child(this.lower(look, { cols: size.cols, rows: available - listRows }).flex_1());
+    const minRowHeight = rows(look, MIN_PANE_ROWS3);
+    const fallbackHeight = this.splitFallbackHeight(look, size);
+    const [, lowerHeight = 0] = this.verticalSplits.paneSizes(look, "vertical", fallbackHeight, [
+      minRowHeight,
+      minRowHeight
+    ]);
+    const lowerRows = Math.max(1, Math.floor(lowerHeight / look.row));
+    return v_flex21().id("git-graph").size_full().min_h(0).min_w(0).gap(6).track_focus(this.handle).on_key_down((event, cx) => this.key(event, cx)).child(filterBar(look, { id: "git-graph-filter", input: this.filter, active: this.filtering })).child(this.verticalSplits.render(look, {
+      id: "git-graph-split",
+      axis: "vertical",
+      fallbackTotal: fallbackHeight,
+      onPointerUp: () => {
+        this.lowerPairSplits.endDrag();
+        this.lowerTripleSplits.endDrag();
+      },
+      panes: [
+        { element: this.commitsBox(look), min: minRowHeight },
+        { element: this.lower(look, { cols: size.cols, rows: lowerRows }), min: minRowHeight }
+      ]
+    }).flex_1());
   }
 }
 

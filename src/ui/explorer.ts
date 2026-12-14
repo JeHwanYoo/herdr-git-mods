@@ -17,7 +17,7 @@ import {
 } from "./explorer/search.ts";
 import { type PathRow, PathTree, pathStatuses, workingStatus } from "./explorer/tree.ts";
 import type { AppShortcut, BodySize, RefreshScope, Services, TabStatus, TabView } from "./shell.ts";
-import { type Color, cols, GLYPH, type Look, statusColor } from "./theme.ts";
+import { type Color, cols, GLYPH, type Look, rows, statusColor } from "./theme.ts";
 import {
   box,
   countedTitle,
@@ -25,6 +25,7 @@ import {
   filterBar,
   isChord,
   ListViewport,
+  SplitPanes,
   scrollbar,
   sectionLabel,
   viewportOffset,
@@ -35,6 +36,9 @@ type Pane = "explorer" | "preview";
 
 const SEARCH_DEBOUNCE_MS = 120;
 const LIST_HORIZONTAL_STEP = 1;
+const MIN_LEFT_COLS = 20;
+const MIN_PREVIEW_COLS = 28;
+const MIN_PANE_ROWS = 4;
 
 interface Filter {
   results: SearchResult[];
@@ -79,6 +83,9 @@ export class FilesTab implements TabView {
   private readonly treeHandle: FocusHandle;
   private readonly previewHandle: FocusHandle;
   private size: BodySize = { width: 0, height: 0, cols: 120, rows: 40, wide: true };
+  private readonly wideSplits = new SplitPanes([350]);
+  private readonly leftSplits = new SplitPanes([500]);
+  private readonly narrowSplits = new SplitPanes([260, 500]);
 
   constructor(
     private readonly services: Services,
@@ -903,35 +910,60 @@ export class FilesTab implements TabView {
 
   render(look: Look, size: BodySize, cx: Context): Element {
     this.size = size;
+    if (size.wide) this.narrowSplits.endDrag();
+    else {
+      this.wideSplits.endDrag();
+      this.leftSplits.endDrag();
+    }
     if (this.active && this.root !== this.repositoryRoot()) this.requestFiles(cx);
     this.syncBlame(cx);
-    const left = v_flex()
-      .flex_1()
+    const treePane = v_flex()
       .min_h(0)
       .min_w(0)
-      .gap(6)
-      .child(
-        v_flex()
-          .flex_1()
-          .min_h(0)
-          .child(this.applied() ? this.resultsBox(look) : this.treeBox(look)),
-      )
-      .child(v_flex().flex_1().min_h(0).child(this.workspaces.render(look).flex_1()));
+      .child(this.applied() ? this.resultsBox(look) : this.treeBox(look));
+    const workspacesPane = v_flex().min_h(0).min_w(0).child(this.workspaces.render(look).flex_1());
     const preview = v_flex().min_h(0).min_w(0).child(this.previewBox(look));
+    const minRowHeight = rows(look, MIN_PANE_ROWS);
+    const fallbackHeight =
+      size.height > 0
+        ? Math.max(0, size.height * (look.row / look.screenRow) - (look.row + 8 + 6))
+        : rows(look, Math.max(0, size.rows - 2));
     const panes = size.wide
-      ? h_flex()
+      ? this.wideSplits
+          .render(look, {
+            id: "git-files-panes",
+            axis: "horizontal",
+            fallbackTotal: cols(look, size.cols),
+            onPointerUp: () => this.leftSplits.endDrag(),
+            panes: [
+              {
+                element: this.leftSplits.render(look, {
+                  id: "git-files-left",
+                  axis: "vertical",
+                  fallbackTotal: fallbackHeight,
+                  panes: [
+                    { element: treePane, min: minRowHeight },
+                    { element: workspacesPane, min: minRowHeight },
+                  ],
+                }),
+                min: cols(look, MIN_LEFT_COLS),
+              },
+              { element: preview, min: cols(look, MIN_PREVIEW_COLS) },
+            ],
+          })
           .flex_1()
-          .min_h(0)
-          .gap(6)
-          .items_stretch()
-          .child(left.flex_none().w(`${35}%`))
-          .child(preview.flex_1().h_full())
-      : v_flex()
-          .flex_1()
-          .min_h(0)
-          .gap(6)
-          .child(left.h(`${50}%`).flex_none())
-          .child(preview.flex_1());
+      : this.narrowSplits
+          .render(look, {
+            id: "git-files-panes",
+            axis: "vertical",
+            fallbackTotal: fallbackHeight,
+            panes: [
+              { element: treePane, min: minRowHeight },
+              { element: workspacesPane, min: minRowHeight },
+              { element: preview, min: minRowHeight },
+            ],
+          })
+          .flex_1();
     return v_flex()
       .size_full()
       .min_h(0)

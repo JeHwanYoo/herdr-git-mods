@@ -36,7 +36,7 @@ import {
   type TabView,
 } from "./shell.ts";
 import { cols, DIALOG, type Look, rows } from "./theme.ts";
-import { type ActionCell, box, filterBar, isChord, scrollbar, spinner } from "./widgets.ts";
+import { type ActionCell, box, filterBar, isChord, SplitPanes, scrollbar, spinner } from "./widgets.ts";
 import type { WorkspacesBox } from "./workspaces.ts";
 
 const GRAPH_ACTIONS: readonly (Pick<ActionCell, "label" | "shortcut" | "icon" | "symbol" | "variant"> & {
@@ -51,10 +51,9 @@ const GRAPH_ACTIONS: readonly (Pick<ActionCell, "label" | "shortcut" | "icon" | 
 ];
 
 const REVEAL_LIMIT = 10_000;
-const SPLIT_SCALE = 1_000;
-const DEFAULT_SPLITS = [200, 600] as const;
 const MIN_FILES_WIDTH = 20;
 const MIN_DIFF_WIDTH = 24;
+const MIN_PANE_ROWS = 5;
 const WIDE_LOWER = 90;
 
 interface GraphState {
@@ -107,19 +106,6 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function paneWidths(total: number): [number, number, number] {
-  if (total < MIN_FILES_WIDTH + MIN_DIFF_WIDTH * 2) {
-    const files = Math.floor(total / 5);
-    const before = Math.floor((total * 2) / 5);
-    return [files, before, total - files - before];
-  }
-  const scaled = (split: number) => Math.floor((total * split) / SPLIT_SCALE);
-  const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(value, high));
-  const first = clamp(scaled(DEFAULT_SPLITS[0]), MIN_FILES_WIDTH, total - MIN_DIFF_WIDTH * 2);
-  const second = clamp(scaled(DEFAULT_SPLITS[1]), first + MIN_DIFF_WIDTH, total - MIN_DIFF_WIDTH);
-  return [first, second - first, total - second];
-}
-
 async function readPages(
   git: RunGit,
   request: { start: string | null; offset: number; count: number },
@@ -164,6 +150,9 @@ export class GraphTab implements TabView {
   private graphWidth = 0;
   private graphVisible = 0;
   private wheel = 0;
+  private readonly verticalSplits = new SplitPanes([580]);
+  private readonly lowerPairSplits = new SplitPanes([200]);
+  private readonly lowerTripleSplits = new SplitPanes([200, 600]);
 
   constructor(
     private readonly services: Services,
@@ -942,39 +931,73 @@ export class GraphTab implements TabView {
     return footer ? element.child(footer) : element;
   }
 
+  private splitFallbackHeight(look: Look, size: BodySize): number {
+    if (size.height > 0) return Math.max(0, size.height * (look.row / look.screenRow) - (look.row + 8 + 6));
+    return rows(look, Math.max(0, size.rows - 2));
+  }
+
   private lower(look: Look, size: { cols: number; rows: number }): Element {
     const preview = this.inspect.previewOpen();
     const onFocus = () => this.handle.focus();
-    const height = size.rows;
     if (size.cols < WIDE_LOWER) {
+      this.lowerPairSplits.endDrag();
+      this.lowerTripleSplits.endDrag();
       const pane = preview
         ? this.inspect.renderPreview(look, size, onFocus)
         : this.inspect.renderDetails(look, onFocus);
-      return h_flex().h(rows(look, height)).flex_none().items_stretch().child(pane.flex_1());
+      return h_flex().size_full().min_h(0).min_w(0).items_stretch().child(pane.flex_1());
     }
-    const [first, second, third] = paneWidths(size.cols);
-    const row = h_flex()
-      .h(rows(look, height))
-      .flex_none()
-      .gap(6)
-      .child(this.workspaces.render(look).w(cols(look, first)).flex_none().h_full());
-    if (!preview) return row.child(this.inspect.renderDetails(look, onFocus).flex_1().h_full());
-    return row
-      .child(this.inspect.renderDetails(look, onFocus).w(cols(look, second)).flex_none().h_full())
-      .child(this.inspect.renderPreview(look, { cols: third, rows: height }, onFocus).flex_1().h_full());
+    const minFiles = cols(look, MIN_FILES_WIDTH);
+    const minDiff = cols(look, MIN_DIFF_WIDTH);
+    const fallbackWidth = cols(look, size.cols);
+    if (!preview) {
+      this.lowerTripleSplits.endDrag();
+      return this.lowerPairSplits.render(look, {
+        id: "git-graph-lower-pair",
+        axis: "horizontal",
+        fallbackTotal: fallbackWidth,
+        panes: [
+          { element: this.workspaces.render(look), min: minFiles },
+          { element: this.inspect.renderDetails(look, onFocus), min: minDiff },
+        ],
+      });
+    }
+    this.lowerPairSplits.endDrag();
+    const [, , thirdPx = 0] = this.lowerTripleSplits.paneSizes(look, "horizontal", fallbackWidth, [
+      minFiles,
+      minDiff,
+      minDiff,
+    ]);
+    const thirdCols = Math.max(1, Math.floor(thirdPx / look.cell));
+    return this.lowerTripleSplits.render(look, {
+      id: "git-graph-lower-triple",
+      axis: "horizontal",
+      fallbackTotal: fallbackWidth,
+      panes: [
+        { element: this.workspaces.render(look), min: minFiles },
+        { element: this.inspect.renderDetails(look, onFocus), min: minDiff },
+        { element: this.inspect.renderPreview(look, { cols: thirdCols, rows: size.rows }, onFocus), min: minDiff },
+      ],
+    });
   }
 
   commitListRegion(look: Look, size: BodySize): { top: number; height: number } {
-    return { top: look.row + 8 + 6, height: rows(look, this.commitListRows(size)) };
-  }
-
-  private commitListRows(size: BodySize): number {
-    return Math.round((Math.max(0, size.rows - 2) * 58) / 100);
+    const min = rows(look, MIN_PANE_ROWS);
+    const [height = 0] = this.verticalSplits.paneSizes(look, "vertical", this.splitFallbackHeight(look, size), [
+      min,
+      min,
+    ]);
+    return { top: look.row + 8 + 6, height };
   }
 
   render(look: Look, size: BodySize): Element {
-    const available = Math.max(0, size.rows - 2);
-    const listRows = this.commitListRows(size);
+    const minRowHeight = rows(look, MIN_PANE_ROWS);
+    const fallbackHeight = this.splitFallbackHeight(look, size);
+    const [, lowerHeight = 0] = this.verticalSplits.paneSizes(look, "vertical", fallbackHeight, [
+      minRowHeight,
+      minRowHeight,
+    ]);
+    const lowerRows = Math.max(1, Math.floor(lowerHeight / look.row));
     return v_flex()
       .id("git-graph")
       .size_full()
@@ -984,7 +1007,22 @@ export class GraphTab implements TabView {
       .track_focus(this.handle)
       .on_key_down((event, cx) => this.key(event, cx))
       .child(filterBar(look, { id: "git-graph-filter", input: this.filter, active: this.filtering }))
-      .child(this.commitsBox(look).h(rows(look, listRows)).flex_none())
-      .child(this.lower(look, { cols: size.cols, rows: available - listRows }).flex_1());
+      .child(
+        this.verticalSplits
+          .render(look, {
+            id: "git-graph-split",
+            axis: "vertical",
+            fallbackTotal: fallbackHeight,
+            onPointerUp: () => {
+              this.lowerPairSplits.endDrag();
+              this.lowerTripleSplits.endDrag();
+            },
+            panes: [
+              { element: this.commitsBox(look), min: minRowHeight },
+              { element: this.lower(look, { cols: size.cols, rows: lowerRows }), min: minRowHeight },
+            ],
+          })
+          .flex_1(),
+      );
   }
 }
